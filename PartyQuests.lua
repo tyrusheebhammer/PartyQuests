@@ -1,6 +1,7 @@
 -- One column per party member, one row per objective.
 -- Your log is read locally. Other columns arrive as addon messages from party
--- members running this addon; nothing is written to chat.
+-- members running this addon. Members without it use the game's party-progress
+-- tooltip. Nothing is written to chat.
 
 local PREFIX = "PartyQuests"
 local US = "\31"
@@ -17,6 +18,8 @@ local LABEL_W = 210
 local LEVEL_W = 36
 local LEVEL_X = 6
 local NAME_X = LEVEL_X + LEVEL_W + 8
+local ITEM_SIZE = 16
+local ITEM_GAP = 2
 local OBJ_X = NAME_X + 16
 local COL_W = 64
 local MIN_W, MIN_H = 220, 120
@@ -71,6 +74,7 @@ local sentQuest = {}
 local baselineReady = false
 local sendScheduled, forceNext = false, false
 local refreshScheduled = false
+local secureDirty = false
 local helloScheduled = false
 local lastGroupSize = 0
 local playerLevelOverride
@@ -843,7 +847,11 @@ local function MembersOn(questID, roster)
   for i = 1, #roster do
     local person = roster[i]
     local data = FindMember(person)
-    if data and data.seen and data.quests[questID] then
+    local on = data and data.seen and data.quests[questID]
+    if not on and person.unit ~= "player" and data and data.tip and data.tip.on and data.tip.on[questID] then
+      on = true
+    end
+    if on then
       count = count + 1
       if person.unit == "player" then mine = true end
     end
@@ -893,6 +901,355 @@ local function Bump(questID, index)
     objectiveHot[questID] = bag
   end
   bag[index] = progressTick
+end
+
+-- This client's usage string is:
+--   local data = C_TooltipInfo.GetQuestPartyProgress(questID [, omitTitle, ignoreActivePlayer])
+-- omitTitle and ignoreActivePlayer are both optional. Passing true, true drops
+-- the quest title and the local player, leaving each other member's name and
+-- then that person's objective lines.
+local function Secret(value)
+  if value == nil or type(issecretvalue) ~= "function" then return false end
+  local ok, secret = pcall(issecretvalue, value)
+  return ok and secret and true or false
+end
+
+local function CallPartyProgress(questID)
+  local fn = C_TooltipInfo and C_TooltipInfo.GetQuestPartyProgress
+  if type(fn) ~= "function" then return nil, "missing" end
+  local ok, data = pcall(fn, questID, true, true)
+  if not ok then ok, data = pcall(fn, questID, true) end
+  if not ok then ok, data = pcall(fn, questID) end
+  if not ok then return nil, "error" end
+  return data, "ok"
+end
+
+local function UnitOnQuest(unit, questID)
+  if type(unit) ~= "string" or unit == "" or unit == "player" then return nil end
+  if C_QuestLog and type(C_QuestLog.IsUnitOnQuest) == "function" then
+    local ok, on = pcall(C_QuestLog.IsUnitOnQuest, unit, questID)
+    if ok and type(on) == "boolean" then return on end
+  end
+  if type(IsUnitOnQuest) == "function" and C_QuestLog and type(C_QuestLog.GetLogIndexForQuestID) == "function" then
+    local ok, index = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+    if ok and type(index) == "number" then
+      local ok2, on = pcall(IsUnitOnQuest, index, unit)
+      if ok2 and type(on) == "boolean" then return on end
+      if ok2 then return on and true or false end
+    end
+  end
+  return nil
+end
+
+local function RosterMate(roster, text)
+  if type(text) ~= "string" then return nil end
+  text = text:gsub(":%s*$", "")
+  if text == "" or text:find("%d") then return nil end
+  for i = 1, #roster do
+    local person = roster[i]
+    if person.unit ~= "player" and (SamePerson(text, person.key) or SamePerson(text, person.short)) then
+      return person
+    end
+  end
+end
+
+local function RevealLine(line)
+  if Secret(line) then return nil, true end
+  local text
+  if type(line) == "string" then
+    text = line
+  elseif type(line) == "table" then
+    text = line.leftText
+    if text == nil then text = line.text end
+  end
+  if text == nil then return nil, false end
+  if Secret(text) then return nil, true end
+  if type(text) ~= "string" then return nil, false end
+  text = Clean(text, 180)
+  if text == "" then return nil, false end
+  return text, false
+end
+
+local function LineRole(line)
+  if type(line) ~= "table" then return nil end
+  local kind = line.type
+  if Secret(kind) then return nil end
+  local names = Enum and Enum.TooltipDataLineType
+  if not names or kind == nil then return nil end
+  if names.QuestPlayer and kind == names.QuestPlayer then return "name" end
+  if names.QuestTitle and kind == names.QuestTitle then return "skip" end
+  if names.Blank and kind == names.Blank then return "skip" end
+  if names.QuestObjective and kind == names.QuestObjective then return "objective" end
+  return nil
+end
+
+local function ParseProgressText(text, line)
+  local got, need = text:match("(%d+)%s*/%s*(%d+)")
+  got, need = tonumber(got), tonumber(need)
+  if got and need and need > 0 then
+    return {
+      fulfilled = ClampCount(got),
+      required = ClampCount(need),
+      done = got >= need,
+      kind = "o",
+      label = ObjectiveLabel(text),
+    }
+  end
+  local pct = tonumber(text:match("(%d+)%s*%%"))
+  if pct then
+    pct = math.floor(pct)
+    if pct < 0 then pct = 0 end
+    if pct > 100 then pct = 100 end
+    return {
+      fulfilled = pct,
+      required = 100,
+      done = pct >= 100,
+      kind = "p",
+      label = ObjectiveLabel(text),
+    }
+  end
+  if type(line) == "table" then
+    local filled, required = line.numFulfilled, line.numRequired
+    if not Secret(filled) and not Secret(required) then
+      filled, required = tonumber(filled), tonumber(required)
+      if filled and required and required > 0 then
+        return {
+          fulfilled = ClampCount(filled),
+          required = ClampCount(required),
+          done = filled >= required,
+          kind = "o",
+          label = ObjectiveLabel(text),
+        }
+      end
+    end
+  end
+end
+
+local function PartyLines(data)
+  if type(data) ~= "table" or Secret(data) then return nil end
+  local lines = data.lines
+  if Secret(lines) then return nil end
+  if type(lines) == "table" then return lines end
+  if type(data[1]) == "string" or type(data[1]) == "table" then return data end
+  return {}
+end
+
+local function GroupPartyLines(lines, roster)
+  local blocks, current, tainted = {}, nil, false
+  for i = 1, #lines do
+    local line = lines[i]
+    if Secret(line) then
+      tainted = true
+      if current then current.secret = true end
+    else
+      local role = LineRole(line)
+      local text, secret = RevealLine(line)
+      if secret then
+        tainted = true
+        if current then current.secret = true end
+      elseif role ~= "skip" and text then
+        local person = RosterMate(roster, text)
+        local asName = role == "name" or (role ~= "objective" and person ~= nil)
+        if asName then
+          if person then
+            local block = blocks[person.key]
+            if not block then
+              block = { objs = {}, secret = false }
+              blocks[person.key] = block
+            end
+            current = block
+          else
+            current = nil
+          end
+        elseif current then
+          local parsed = ParseProgressText(text, line)
+          if parsed and #current.objs < MAX_OBJECTIVES then
+            current.objs[#current.objs + 1] = parsed
+          end
+        end
+      end
+    end
+  end
+  return blocks, tainted
+end
+
+local function UsefulLabel(text)
+  local flat = Flat(ObjectiveLabel(text or ""))
+  if flat == "" or flat == "objective" then return nil end
+  return flat
+end
+
+local function StampTip(src, index)
+  return {
+    index = index,
+    fulfilled = src.fulfilled,
+    required = src.required,
+    done = src.done and true or false,
+    kind = src.kind == "p" and "p" or "o",
+    label = src.label,
+  }
+end
+
+local function AlignTipObjectives(parsed, playerQuest)
+  local playerObjs = (playerQuest and playerQuest.objectives) or {}
+  if #parsed == 0 or #playerObjs == 0 then return {} end
+  local function byIndex()
+    local list, n = {}, #parsed
+    if #playerObjs < n then n = #playerObjs end
+    for i = 1, n do list[#list + 1] = StampTip(parsed[i], playerObjs[i].index) end
+    return list
+  end
+  local function byLabel()
+    local list, used = {}, {}
+    for p = 1, #playerObjs do
+      local want = UsefulLabel(playerObjs[p].label)
+      if want then
+        for t = 1, #parsed do
+          if not used[t] and UsefulLabel(parsed[t].label) == want then
+            used[t] = true
+            list[#list + 1] = StampTip(parsed[t], playerObjs[p].index)
+            break
+          end
+        end
+      end
+    end
+    return list
+  end
+  if #parsed ~= #playerObjs then return byLabel() end
+  local scrambled, comparable = false, 0
+  for i = 1, #parsed do
+    local left, right = UsefulLabel(parsed[i].label), UsefulLabel(playerObjs[i].label)
+    if left and right then
+      comparable = comparable + 1
+      if left ~= right then scrambled = true end
+    end
+  end
+  if not scrambled then return byIndex() end
+  local leftover, sameSet = {}, comparable == #parsed
+  for i = 1, #playerObjs do
+    local label = UsefulLabel(playerObjs[i].label)
+    if label then leftover[label] = (leftover[label] or 0) + 1 end
+  end
+  for i = 1, #parsed do
+    local label = UsefulLabel(parsed[i].label)
+    if not label or not leftover[label] or leftover[label] < 1 then
+      sameSet = false
+      break
+    end
+    leftover[label] = leftover[label] - 1
+  end
+  if sameSet then return byLabel() end
+  return byIndex()
+end
+
+local function NoteTipProgress(prev, aligned, questID)
+  if not prev or prev.blank then return end
+  for i = 1, #aligned do
+    local obj = aligned[i]
+    local old = ObjectiveAt(prev, obj.index)
+    if old and (obj.fulfilled > old.fulfilled or (obj.done and not old.done)) then
+      Bump(questID, obj.index)
+    end
+  end
+end
+
+local function TipHolder(person)
+  local data = FindMember(person)
+  if data and data.seen then return nil end
+  if not data then
+    data = { quests = {}, seen = false }
+    members[person.key] = data
+  end
+  if not data.tip then data.tip = { asked = {}, on = {}, quests = {} } end
+  return data
+end
+
+local function ApplyTip(person, questID, block, status, tainted, playerQuest)
+  if status == "error" then return end
+  local data = TipHolder(person)
+  if not data then return end
+  local tip = data.tip
+  local prev = tip.quests[questID]
+  if not block then
+    if tainted and prev and not prev.blank then
+      tip.asked[questID] = true
+      tip.on[questID] = true
+      tip.heard = true
+      return
+    end
+    local on = UnitOnQuest(person.unit, questID)
+    if on == nil then return end
+    tip.asked[questID] = true
+    tip.heard = true
+    tip.on[questID] = on and true or false
+    if on then
+      tip.quests[questID] = { objectives = {}, blank = true }
+    else
+      tip.quests[questID] = nil
+    end
+    return
+  end
+  local aligned = AlignTipObjectives(block.objs, playerQuest)
+  if block.secret and prev and not prev.blank then
+    if #aligned == 0 then
+      tip.asked[questID] = true
+      tip.on[questID] = true
+      tip.heard = true
+      return
+    end
+    local seen = {}
+    for i = 1, #aligned do seen[aligned[i].index] = true end
+    for i = 1, #prev.objectives do
+      local old = prev.objectives[i]
+      if not seen[old.index] then aligned[#aligned + 1] = old end
+    end
+  end
+  tip.asked[questID] = true
+  tip.on[questID] = true
+  tip.heard = true
+  if #aligned == 0 then
+    tip.quests[questID] = { objectives = {}, blank = true }
+  else
+    NoteTipProgress(prev, aligned, questID)
+    tip.quests[questID] = { objectives = aligned, blank = false }
+  end
+end
+
+local function PullPartyProgress(roster)
+  local others = false
+  for i = 1, #roster do
+    if roster[i].unit ~= "player" then others = true break end
+  end
+  if not others then return end
+  local mineKey = MyKey()
+  local mine = mineKey and members[mineKey]
+  if not mine or not mine.order then return end
+  for i = 1, #mine.order do
+    local questID = mine.order[i]
+    local playerQuest = mine.quests[questID]
+    local data, status = CallPartyProgress(questID)
+    local blocks, tainted = {}, false
+    if status == "ok" then
+      if data == nil then
+        blocks, tainted = {}, false
+      else
+        local lines = PartyLines(data)
+        if not lines then
+          status = "error"
+        else
+          blocks, tainted = GroupPartyLines(lines, roster)
+        end
+      end
+    end
+    if status ~= "error" then
+      for r = 1, #roster do
+        local person = roster[r]
+        if person.unit ~= "player" then
+          ApplyTip(person, questID, blocks[person.key], status, tainted, playerQuest)
+        end
+      end
+    end
+  end
 end
 
 -- The first time a quest is seen, its counts are only remembered. A later
@@ -1163,13 +1520,20 @@ local function ObjectiveRows(questID, roster)
     local info = list[i]
     local allDone = #roster > 0
     for p = 1, #roster do
-      local quest, data = QuestBy(roster[p], questID)
+      local person = roster[p]
+      local quest, data = QuestBy(person, questID)
       local done = false
       if data and data.seen and quest then
         if info.index == 0 then
           done = quest.complete and true or false
         else
           local obj = ObjectiveAt(quest, info.index)
+          done = obj and obj.done and true or false
+        end
+      elseif person.unit ~= "player" and data and data.tip and data.tip.asked and data.tip.asked[questID] and data.tip.on and data.tip.on[questID] then
+        local tquest = data.tip.quests[questID]
+        if tquest and not tquest.blank and info.index ~= 0 then
+          local obj = ObjectiveAt(tquest, info.index)
           done = obj and obj.done and true or false
         end
       end
@@ -1183,17 +1547,7 @@ local function ObjectiveRows(questID, roster)
   return kept
 end
 
-local function Cell(person, questID, rowInfo)
-  local quest, data = QuestBy(person, questID)
-  if not data or not data.seen then return "...", C.dim end
-  if not quest then return "—", C.dim end
-  if rowInfo.summary then return "Done", C.good end
-  if rowInfo.index == 0 then
-    if quest.complete then return "Yes", C.good end
-    return "No", C.dim
-  end
-  local obj = ObjectiveAt(quest, rowInfo.index)
-  if not obj then return "—", C.dim end
+local function FormatCount(obj)
   local text
   if obj.kind == "p" then
     local pct = 0
@@ -1208,6 +1562,45 @@ local function Cell(person, questID, rowInfo)
   if obj.done then return text, C.good end
   if obj.fulfilled > 0 then return text, C.text end
   return text, C.dim
+end
+
+local TIP_COUNT = "On the quest. This count is from the game tooltip, so the detail is limited to what that tooltip sent."
+local TIP_NONE = "On the quest. The game tooltip did not include a count."
+
+local function Cell(person, questID, rowInfo)
+  local quest, data = QuestBy(person, questID)
+  if data and data.seen then
+    if not quest then return "—", C.dim end
+    if rowInfo.summary then return "Done", C.good end
+    if rowInfo.index == 0 then
+      if quest.complete then return "Yes", C.good end
+      return "No", C.dim
+    end
+    local obj = ObjectiveAt(quest, rowInfo.index)
+    if not obj then return "—", C.dim end
+    return FormatCount(obj)
+  end
+  local tip = data and data.tip
+  if person.unit == "player" or not tip or not tip.asked or not tip.asked[questID] then
+    return "...", C.dim
+  end
+  if not tip.on or not tip.on[questID] then return "—", C.dim end
+  local tquest = tip.quests and tip.quests[questID]
+  if not tquest or tquest.blank or rowInfo.index == 0 then
+    return "", C.dim, TIP_NONE
+  end
+  if rowInfo.summary then
+    local done = #tquest.objectives > 0
+    for i = 1, #tquest.objectives do
+      if not tquest.objectives[i].done then done = false break end
+    end
+    if done then return "Done", C.good, TIP_COUNT end
+    return "", C.dim, TIP_NONE
+  end
+  local obj = ObjectiveAt(tquest, rowInfo.index)
+  if not obj then return "", C.dim, TIP_NONE end
+  local text, color = FormatCount(obj)
+  return text, color, TIP_COUNT
 end
 
 local function ClassColor(person)
@@ -1394,6 +1787,262 @@ local function DressPlay(button)
   return true
 end
 
+-- The usable quest item Blizzard draws on the objective tracker. The log index
+-- API is GetQuestLogSpecialItemInfo; UseQuestLogSpecialItem is protected, so
+-- the button is secure and the rest of the row stays a normal frame.
+local function ItemLocked()
+  return InCombatLockdown and InCombatLockdown()
+end
+
+local function ItemIDFromLink(link)
+  if type(link) ~= "string" then return nil end
+  local id = link:match("item:(%d+)")
+  return id and tonumber(id) or nil
+end
+
+local function QuestLogIndex(questID)
+  if type(questID) ~= "number" then return nil end
+  if not (C_QuestLog and C_QuestLog.GetLogIndexForQuestID) then return nil end
+  local ok, value = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+  if ok and type(value) == "number" and value > 0 then return value end
+  return nil
+end
+
+local function SpecialItem(questID, complete)
+  if type(GetQuestLogSpecialItemInfo) ~= "function" then return nil end
+  local index = QuestLogIndex(questID)
+  if not index then return nil end
+  local ok, link, texture, charges, showWhenComplete = pcall(GetQuestLogSpecialItemInfo, index)
+  if not ok or type(link) ~= "string" or link == "" then return nil end
+  if complete and showWhenComplete == false then return nil end
+  local itemID = ItemIDFromLink(link)
+  local name = link:match("%[(.-)%]")
+  if not name or name == "" then name = link end
+  local texOK = (type(texture) == "string" and texture ~= "") or (type(texture) == "number" and texture > 0)
+  if not texOK then
+    texture = nil
+    if itemID and C_Item and C_Item.GetItemIconByID then
+      local tok, tex = pcall(C_Item.GetItemIconByID, itemID)
+      if tok and ((type(tex) == "string" and tex ~= "") or (type(tex) == "number" and tex > 0)) then
+        texture = tex
+      end
+    end
+    if not texture and itemID and type(GetItemIcon) == "function" then
+      local tok, tex = pcall(GetItemIcon, itemID)
+      if tok and ((type(tex) == "string" and tex ~= "") or (type(tex) == "number" and tex > 0)) then
+        texture = tex
+      end
+    end
+  end
+  if not texture then return nil end
+  return {
+    index = index,
+    link = link,
+    texture = texture,
+    itemID = itemID,
+    name = name,
+    charges = type(charges) == "number" and charges or nil,
+  }
+end
+
+local function ItemAttribute(info)
+  if info.itemID then return "item:" .. info.itemID end
+  if type(info.link) == "string" and info.link:find("item:", 1, true) then return info.link end
+  return info.name
+end
+
+local function ShowItemTooltip(self)
+  if not GameTooltip then return end
+  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  local shown = false
+  if self.logIndex and GameTooltip.SetQuestLogSpecialItem then
+    shown = pcall(GameTooltip.SetQuestLogSpecialItem, GameTooltip, self.logIndex)
+  end
+  if not shown and self.itemID and GameTooltip.SetItemByID then
+    shown = pcall(GameTooltip.SetItemByID, GameTooltip, self.itemID)
+  end
+  if not shown and type(self.itemLink) == "string" and self.itemLink:find("|H", 1, true) and GameTooltip.SetHyperlink then
+    shown = pcall(GameTooltip.SetHyperlink, GameTooltip, self.itemLink)
+  end
+  if not shown then
+    GameTooltip:SetText(self.itemName or "Quest Item", C.gold[1], C.gold[2], C.gold[3])
+    GameTooltip:Show()
+  end
+end
+
+local function ApplyItemCooldown(button, index)
+  local cd = button.cooldown
+  local icon = button.icon
+  if icon then icon:SetVertexColor(1, 1, 1) end
+  if not cd or type(GetQuestLogSpecialItemCooldown) ~= "function" or type(index) ~= "number" then return end
+  local ok, start, duration, enable = pcall(GetQuestLogSpecialItemCooldown, index)
+  if not ok or type(start) ~= "number" or type(duration) ~= "number" then
+    if cd.Clear then pcall(cd.Clear, cd) end
+    return
+  end
+  if duration > 0 and start > 0 then
+    pcall(cd.SetCooldown, cd, start, duration)
+  elseif cd.Clear then
+    pcall(cd.Clear, cd)
+  end
+  if icon and duration > 0 and enable == 0 then
+    icon:SetVertexColor(0.4, 0.4, 0.4)
+  end
+end
+
+local function ParkQuestItem(button)
+  button:SetAlpha(0)
+  if button.SetHitRectInsets then
+    pcall(button.SetHitRectInsets, button, 10000, 10000, 10000, 10000)
+  end
+end
+
+local function ClaimQuestItem(button)
+  button:SetAlpha(1)
+  if button.SetHitRectInsets then
+    pcall(button.SetHitRectInsets, button, 0, 0, 0, 0)
+  end
+end
+
+local function PaintItemCount(button, charges)
+  if not button.count then return end
+  if type(charges) == "number" and charges > 1 then
+    button.count:SetText(tostring(charges))
+  else
+    button.count:SetText("")
+  end
+end
+
+local function EnsureItem(row)
+  if row.item then return row.item end
+  if ItemLocked() then return nil end
+  local button
+  local createdOK, created = pcall(CreateFrame, "Button", nil, row, "SecureActionButtonTemplate")
+  if createdOK and created then
+    button = created
+    button.secure = true
+  else
+    button = CreateFrame("Button", nil, row)
+    button.secure = false
+  end
+  button:SetSize(ITEM_SIZE, ITEM_SIZE)
+  button:SetFrameLevel((row:GetFrameLevel() or 0) + 6)
+  if button.RegisterForClicks then
+    pcall(button.RegisterForClicks, button, "LeftButtonUp", "LeftButtonDown")
+  end
+  if button.secure then
+    pcall(button.SetAttribute, button, "type", "item")
+  else
+    button:SetScript("OnClick", function(self)
+      if ItemLocked() then return end
+      if type(self.logIndex) ~= "number" or type(UseQuestLogSpecialItem) ~= "function" then return end
+      pcall(UseQuestLogSpecialItem, self.logIndex)
+    end)
+  end
+  local icon = button:CreateTexture(nil, "ARTWORK")
+  icon:SetAllPoints()
+  icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+  button.icon = icon
+  local cdOK, cd = pcall(CreateFrame, "Cooldown", nil, button, "CooldownFrameTemplate")
+  if not cdOK or not cd then
+    cdOK, cd = pcall(CreateFrame, "Cooldown", nil, button)
+  end
+  if cdOK and cd then
+    cd:SetAllPoints(button)
+    cd:EnableMouse(false)
+    if cd.SetHideCountdownNumbers then pcall(cd.SetHideCountdownNumbers, cd, true) end
+    button.cooldown = cd
+  end
+  local overlay = CreateFrame("Frame", nil, button)
+  overlay:SetAllPoints()
+  overlay:EnableMouse(false)
+  if button.cooldown then overlay:SetFrameLevel(button.cooldown:GetFrameLevel() + 1) end
+  local count = overlay:CreateFontString(nil, "OVERLAY")
+  count:SetPoint("BOTTOMRIGHT", 1, 0)
+  count:SetJustifyH("RIGHT")
+  Font(count, 9, C.text, false)
+  button.count = count
+  button:SetScript("OnEnter", ShowItemTooltip)
+  button:SetScript("OnLeave", function()
+    if GameTooltip then GameTooltip:Hide() end
+  end)
+  button:Hide()
+  row.item = button
+  return button
+end
+
+local function SameItem(button, info)
+  if button.itemID and info.itemID then return button.itemID == info.itemID end
+  return button.itemLink == info.link
+end
+
+local function ShowQuestItem(row, questID, info)
+  if not info then return false end
+  local button = row.item
+  if ItemLocked() then
+    if button and button:IsShown() and button.questID == questID and SameItem(button, info) then
+      button.held = nil
+      button.logIndex = info.index
+      if info.texture then pcall(button.icon.SetTexture, button.icon, info.texture) end
+      PaintItemCount(button, info.charges)
+      ClaimQuestItem(button)
+      ApplyItemCooldown(button, info.index)
+      return true
+    end
+    secureDirty = true
+    return false
+  end
+  button = EnsureItem(row)
+  if not button then
+    secureDirty = true
+    return false
+  end
+  button.held = nil
+  button.questID = questID
+  button.logIndex = info.index
+  button.itemID = info.itemID
+  button.itemLink = info.link
+  button.itemName = info.name
+  if button.secure then
+    local attr = ItemAttribute(info)
+    if attr and button.GetAttribute and button:GetAttribute("item") ~= attr then
+      pcall(button.SetAttribute, button, "item", attr)
+    end
+  end
+  pcall(button.icon.SetTexture, button.icon, info.texture)
+  button.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+  PaintItemCount(button, info.charges)
+  button:ClearAllPoints()
+  button:SetPoint("LEFT", row, "LEFT", NAME_X, 0)
+  button:SetSize(ITEM_SIZE, ITEM_SIZE)
+  ClaimQuestItem(button)
+  button:Show()
+  ApplyItemCooldown(button, info.index)
+  return true
+end
+
+local function SweepQuestItems()
+  for i = 1, #rows do
+    local button = rows[i].item
+    if button and button.held then
+      if ItemLocked() then
+        ParkQuestItem(button)
+        secureDirty = true
+      else
+        button.held = nil
+        button.questID = nil
+        button.logIndex = nil
+        button.itemID = nil
+        button.itemLink = nil
+        button.itemName = nil
+        PaintItemCount(button, nil)
+        if button.cooldown and button.cooldown.Clear then pcall(button.cooldown.Clear, button.cooldown) end
+        button:Hide()
+      end
+    end
+  end
+end
+
 local function AcquireRow()
   local row = CreateFrame("Frame", nil, content)
   row:SetHeight(18)
@@ -1440,6 +2089,7 @@ local function AcquireRow()
     if GameTooltip then GameTooltip:Hide() end
   end)
   row:SetScript("OnMouseUp", function(self, button)
+    if self.item and self.item:IsShown() and self.item:IsMouseOver() then return end
     if button ~= "LeftButton" or not db then return end
     if self.action == "toggle-untracked" then
       db.untrackedOpen = not db.untrackedOpen
@@ -1473,7 +2123,8 @@ local function StatusText(roster)
     local person = roster[i]
     if person.unit ~= "player" then
       local data = FindMember(person)
-      if not data or not data.seen then waiting[#waiting + 1] = person.short end
+      local heard = data and data.tip and data.tip.heard
+      if (not data or not data.seen) and not heard then waiting[#waiting + 1] = person.short end
     end
   end
   if #waiting > 0 then return "Waiting on " .. table.concat(waiting, ", ") end
@@ -2049,6 +2700,7 @@ function Refresh()
   Prune(roster)
   PruneUntracked()
   NoteProgress()
+  PullPartyProgress(roster)
   if not frame:IsShown() then return end
   ApplyOpacity()
 
@@ -2142,6 +2794,9 @@ function Refresh()
       row.play:Hide()
       row.play.questID = nil
     end
+    if row.item then row.item.held = true end
+    row:SetAlpha(1)
+    row:EnableMouse(true)
     if row.level then
       row.level:Hide()
       row.level:SetText("")
@@ -2177,17 +2832,24 @@ function Refresh()
     row.level:SetWidth(LEVEL_W)
     Font(row.level, 12, titleColor, false)
     row.level:SetText(levelText)
+    local nameX = NAME_X
+    local itemInfo = SpecialItem(questID, mineQuest and mineQuest.complete)
+    if ShowQuestItem(row, questID, itemInfo) then
+      nameX = NAME_X + ITEM_SIZE + ITEM_GAP
+    end
     row.label:ClearAllPoints()
-    row.label:SetPoint("LEFT", row, "LEFT", NAME_X, 0)
+    row.label:SetPoint("LEFT", row, "LEFT", nameX, 0)
     Font(row.label, 12, titleColor, false)
     row.label:SetText(title)
     local names = {}
     for i = 1, #roster do
-      local quest = QuestBy(roster[i], questID)
+      local quest, data = QuestBy(roster[i], questID)
       if quest then
         local who = roster[i].short
         if quest.complete then who = who .. " (ready)" end
         names[#names + 1] = who
+      elseif roster[i].unit ~= "player" and data and data.tip and data.tip.on[questID] then
+        names[#names + 1] = roster[i].short
       end
     end
     local hint = IsUntracked(questID) and "Shift-click to track again." or "Shift-click to move this quest to Untracked."
@@ -2210,7 +2872,7 @@ function Refresh()
       local playLeft = width - 22
       if playLeft < nameLimit then nameLimit = playLeft end
     end
-    row.label:SetWidth(math.max(24, nameLimit - NAME_X))
+    row.label:SetWidth(math.max(24, nameLimit - nameX))
 
     local objectives = ObjectiveRows(questID, roster)
     for o = 1, #objectives do
@@ -2227,11 +2889,16 @@ function Refresh()
       Font(objRow.label, 12, C.text, false)
       local bits = {}
       for c = 1, #roster do
-        local text, color = Cell(roster[c], questID, info)
+        local text, color, note = Cell(roster[c], questID, info)
         local cell = objRow.cells[c]
         cell:SetText(text)
         cell:SetTextColor(color[1], color[2], color[3], color[4] or 1)
-        bits[#bits + 1] = roster[c].short .. ": " .. text
+        if text == "" then
+          bits[#bits + 1] = roster[c].short .. ": " .. (note or "")
+        else
+          bits[#bits + 1] = roster[c].short .. ": " .. text
+          if note then bits[#bits + 1] = note end
+        end
       end
       objRow.tipTitle = info.label or "Objective"
       objRow.tipBody = table.concat(bits, "\n")
@@ -2301,7 +2968,19 @@ function Refresh()
     end
   end
 
-  for i = used + 1, #rows do rows[i]:Hide() end
+  SweepQuestItems()
+  for i = used + 1, #rows do
+    local extra = rows[i]
+    if extra.item and ItemLocked() then
+      extra:SetAlpha(0)
+      extra:EnableMouse(false)
+      ParkQuestItem(extra.item)
+      secureDirty = true
+    else
+      extra:SetAlpha(1)
+      extra:Hide()
+    end
+  end
   content:SetHeight(math.max(1, y))
   footer:SetText(StatusText(roster))
 
@@ -2333,6 +3012,7 @@ events:RegisterEvent("UNIT_QUEST_LOG_CHANGED")
 events:RegisterEvent("CHAT_MSG_ADDON")
 events:RegisterEvent("PLAYER_LEVEL_UP")
 events:RegisterEvent("PLAYER_XP_UPDATE")
+events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:SetScript("OnEvent", function(_, event, a, b, c, d)
   if event == "ADDON_LOADED" then
     if a == "PartyQuests" then
@@ -2379,9 +3059,18 @@ events:SetScript("OnEvent", function(_, event, a, b, c, d)
     ScheduleRefresh()
     SendXP()
   elseif event == "UNIT_QUEST_LOG_CHANGED" then
-    if a == "player" then OnLogChanged() end
+    if a == "player" then
+      OnLogChanged()
+    elseif type(a) == "string" and (a:match("^party%d+$") or a:match("^raid%d+$")) then
+      ScheduleRefresh()
+    end
   elseif event == "CHAT_MSG_ADDON" then
     OnAddon(a, b, c, d)
+  elseif event == "PLAYER_REGEN_ENABLED" then
+    if secureDirty then
+      secureDirty = false
+      ScheduleRefresh()
+    end
   else
     OnLogChanged()
   end
