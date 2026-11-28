@@ -14,6 +14,9 @@ local TITLE_H = 28
 local HEAD_H = 36
 local FOOT_H = 18
 local LABEL_W = 210
+local LEVEL_W = 36
+local LEVEL_X = 6
+local NAME_X = LEVEL_X + LEVEL_W + 8
 local COL_W = 64
 local MIN_W, MIN_H = 220, 120
 local MAX_W, MAX_H = 1400, 1000
@@ -1299,6 +1302,14 @@ local function AcquireRow()
   row:SetHeight(18)
   row.bg = Solid(row, "BACKGROUND", C.row)
   row.bg:SetAllPoints()
+  row.level = row:CreateFontString(nil, "OVERLAY")
+  row.level:SetPoint("LEFT", LEVEL_X, 0)
+  row.level:SetWidth(LEVEL_W)
+  row.level:SetJustifyH("RIGHT")
+  row.level:SetJustifyV("MIDDLE")
+  row.level:SetWordWrap(false)
+  Font(row.level, 12, C.text, false)
+  row.level:Hide()
   row.label = row:CreateFontString(nil, "OVERLAY")
   row.label:SetPoint("LEFT", 6, 0)
   row.label:SetJustifyH("LEFT")
@@ -1592,12 +1603,35 @@ local function BuildFrame()
   close:SetScript("OnEnter", function() closeText:SetTextColor(C.text[1], C.text[2], C.text[3], 1) end)
   close:SetScript("OnLeave", function() closeText:SetTextColor(C.gold[1], C.gold[2], C.gold[3], 1) end)
 
-  local function SortButton(text, mode, tip)
-    local button = CreateFrame("Button", nil, frame)
-    button:SetSize(44, 16)
+  scroll = CreateFrame("ScrollFrame", "PartyQuestsScroll", frame, "UIPanelScrollFrameTemplate")
+  scroll:SetPoint("TOPLEFT", 6, -(TITLE_H + HEAD_H))
+  scroll:SetPoint("BOTTOMRIGHT", -26, FOOT_H)
+  content = CreateFrame("Frame", nil, scroll)
+  content:SetSize(20, 20)
+  scroll:SetScrollChild(content)
+  scroll:EnableMouseWheel(true)
+  scroll:SetScript("OnMouseWheel", function(self, delta)
+    local range = self:GetVerticalScrollRange() or 0
+    local y = self:GetVerticalScroll() - delta * 36
+    if y < 0 then y = 0 end
+    if y > range then y = range end
+    self:SetVerticalScroll(y)
+  end)
+
+  header = CreateFrame("Frame", nil, frame)
+  header:SetHeight(HEAD_H)
+  header:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 0, 0)
+  header:SetPoint("BOTTOMRIGHT", scroll, "TOPRIGHT", 0, 0)
+  local function SortButton(text, mode, tip, x, width)
+    local button = CreateFrame("Button", nil, header)
+    button:SetSize(width, 18)
+    button:SetPoint("LEFT", header, "LEFT", x, 0)
     button.mode = mode
     local label = button:CreateFontString(nil, "OVERLAY")
-    label:SetPoint("CENTER", 0, 0)
+    label:SetPoint("LEFT", button, "LEFT", 0, 0)
+    label:SetWidth(width)
+    label:SetJustifyH("LEFT")
+    label:SetWordWrap(false)
     Font(label, 11, C.muted, false)
     label:SetText(text)
     button.label = label
@@ -1626,51 +1660,27 @@ local function BuildFrame()
     return button
   end
 
-  local nameButton = SortButton("Name", "name", "Reorder the quests on screen by name. This is not saved. Click again to put them back. A later objective update can still move a quest up.")
-  nameButton:SetPoint("TOPRIGHT", close, "TOPLEFT", -4, -2)
-  local levelButton = SortButton("Level", "level", "Reorder the quests on screen by level, low to high. This is not saved. Click again to put them back. A later objective update can still move a quest up.")
-  levelButton:SetPoint("TOPRIGHT", nameButton, "TOPLEFT", -2, 0)
-  local function PlaceTitle()
-    local left = levelButton:GetLeft()
-    local frameLeft = frame:GetLeft()
-    if left and frameLeft then
-      title:SetWidth(math.max(24, left - frameLeft - 16))
-    end
-  end
-  levelButton:HookScript("OnShow", PlaceTitle)
+  header.sortLevel = SortButton(
+    "Level", "level",
+    "Session-only sort, low to high. Click again to restore log order.",
+    LEVEL_X, NAME_X - LEVEL_X - 2
+  )
+  header.sortLevel.label:ClearAllPoints()
+  header.sortLevel.label:SetPoint("RIGHT", header.sortLevel, "LEFT", LEVEL_W, 0)
+  header.sortLevel.label:SetWidth(LEVEL_W + LEVEL_X)
+  header.sortLevel.label:SetJustifyH("RIGHT")
+  header.sortName = SortButton(
+    "Name", "name",
+    "Session-only sort, A to Z. Click again to restore log order.",
+    NAME_X, math.max(24, LABEL_W - NAME_X - 2)
+  )
   SyncSortButtons = function()
     local function paint(button)
       Font(button.label, 11, sortMode == button.mode and C.gold or C.muted, false)
     end
-    paint(levelButton)
-    paint(nameButton)
+    paint(header.sortLevel)
+    paint(header.sortName)
   end
-
-  scroll = CreateFrame("ScrollFrame", "PartyQuestsScroll", frame, "UIPanelScrollFrameTemplate")
-  scroll:SetPoint("TOPLEFT", 6, -(TITLE_H + HEAD_H))
-  scroll:SetPoint("BOTTOMRIGHT", -26, FOOT_H)
-  content = CreateFrame("Frame", nil, scroll)
-  content:SetSize(20, 20)
-  scroll:SetScrollChild(content)
-  scroll:EnableMouseWheel(true)
-  scroll:SetScript("OnMouseWheel", function(self, delta)
-    local range = self:GetVerticalScrollRange() or 0
-    local y = self:GetVerticalScroll() - delta * 36
-    if y < 0 then y = 0 end
-    if y > range then y = range end
-    self:SetVerticalScroll(y)
-  end)
-
-  header = CreateFrame("Frame", nil, frame)
-  header:SetHeight(HEAD_H)
-  header:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 0, 0)
-  header:SetPoint("BOTTOMRIGHT", scroll, "TOPRIGHT", 0, 0)
-  header.label = header:CreateFontString(nil, "OVERLAY")
-  header.label:SetPoint("LEFT", 6, 0)
-  header.label:SetWidth(LABEL_W - 10)
-  header.label:SetJustifyH("LEFT")
-  Font(header.label, 11, C.muted, false)
-  header.label:SetText("Quest")
   header.cols = {}
   for i = 1, MAX_COLS do
     local col = CreateFrame("Frame", nil, header)
@@ -1753,14 +1763,12 @@ local function BuildFrame()
 
   frame:SetScript("OnSizeChanged", function(self, w, h)
     if not db or not scroll then return end
-    PlaceTitle()
     if self.partyQuestsW == w and self.partyQuestsH == h then return end
     self.partyQuestsW, self.partyQuestsH = w, h
     ScheduleRefresh()
   end)
   frame:SetScript("OnShow", function()
     SyncGrip()
-    PlaceTitle()
     ScheduleRefresh()
   end)
 end
@@ -1890,7 +1898,9 @@ function Refresh()
   if cols < 1 then cols = 1 end
   local labelW, colW, width = Metrics(cols)
 
-  header.label:SetWidth(math.max(40, labelW - 10))
+  local nameColW = math.max(24, labelW - NAME_X - 2)
+  header.sortName:SetWidth(nameColW)
+  header.sortName.label:SetWidth(nameColW)
   for i = 1, MAX_COLS do
     local col = header.cols[i]
     local person = roster[i]
@@ -1974,6 +1984,12 @@ function Refresh()
       row.play:Hide()
       row.play.questID = nil
     end
+    if row.level then
+      row.level:Hide()
+      row.level:SetText("")
+    end
+    row.label:ClearAllPoints()
+    row.label:SetPoint("LEFT", row, "LEFT", 6, 0)
     row:SetHeight(height)
     y = y + height
     return row
@@ -1981,8 +1997,6 @@ function Refresh()
 
   local function paintQuest(questID)
     local title, level, mineQuest, haveMine = QuestPresentation(questID, roster)
-    local shown = title
-    if level and level > 0 then shown = "[" .. level .. "]  " .. title end
     local row = nextRow(20)
     row.action = "quest"
     row.questID = questID
@@ -1990,8 +2004,17 @@ function Refresh()
     row.base = C.quest
     row.bg:SetVertexColor(C.quest[1], C.quest[2], C.quest[3], 1)
     local titleColor = DifficultyColor(level) or (haveMine and C.gold or C.goldDim)
+    local levelText = (level and level > 0) and tostring(level) or ""
+    row.level:Show()
+    row.level:ClearAllPoints()
+    row.level:SetPoint("LEFT", row, "LEFT", LEVEL_X, 0)
+    row.level:SetWidth(LEVEL_W)
+    Font(row.level, 12, titleColor, false)
+    row.level:SetText(levelText)
+    row.label:ClearAllPoints()
+    row.label:SetPoint("LEFT", row, "LEFT", NAME_X, 0)
     Font(row.label, 12, titleColor, false)
-    row.label:SetText(shown)
+    row.label:SetText(title)
     local names = {}
     for i = 1, #roster do
       local quest = QuestBy(roster[i], questID)
@@ -2002,12 +2025,13 @@ function Refresh()
       end
     end
     local hint = IsUntracked(questID) and "Shift-click to track again." or "Shift-click to move this quest to Untracked."
-    row.tipTitle = shown
+    row.tipTitle = levelText ~= "" and (levelText .. "  " .. title) or title
     row.tipBody = #names > 0 and (table.concat(names, ", ") .. "\n" .. hint) or hint
     if mineQuest and mineQuest.failed then
       row.tipBody = "Failed\n" .. row.tipBody
     end
     PlaceColumns(row, 0, width - 8, labelW, colW)
+    local nameLimit = labelW - 2
     local voiced = SpokenStories() and Spoken:HasStory("quest", questID)
     if voiced and DressPlay(EnsurePlay(row)) then
       local play = row.play
@@ -2016,8 +2040,10 @@ function Refresh()
       play:SetPoint("RIGHT", row, "RIGHT", -4, 0)
       play:Show()
       PlayGlyph(play)
-      row.label:SetWidth(math.max(40, width - 30))
+      local playLeft = width - 22
+      if playLeft < nameLimit then nameLimit = playLeft end
     end
+    row.label:SetWidth(math.max(24, nameLimit - NAME_X))
 
     local objectives = ObjectiveRows(questID, roster)
     for o = 1, #objectives do
