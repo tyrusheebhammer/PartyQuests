@@ -17,6 +17,7 @@ local LABEL_W = 210
 local LEVEL_W = 36
 local LEVEL_X = 6
 local NAME_X = LEVEL_X + LEVEL_W + 8
+local OBJ_X = NAME_X + 16
 local COL_W = 64
 local MIN_W, MIN_H = 220, 120
 local MAX_W, MAX_H = 1400, 1000
@@ -1242,6 +1243,54 @@ local function SpokenStories()
   return Spoken and Spoken.HasStory and Spoken.PlayStory and Spoken.StopStory and Spoken.DressBoxButton
 end
 
+-- The play button is drawn on each person's own screen. Spoken hides a quest that
+-- this character cannot voice, so another player can be missing the icon for a
+-- reason that only shows up in their install.
+local function VoiceReport()
+  local lines = {}
+  local function line(ok, text)
+    local mark = ok and "|cff6fd37aOK|r" or "|cffc44d38No|r"
+    lines[#lines + 1] = mark .. "  " .. text
+  end
+  if not Spoken then
+    line(false, "Spoken is not installed.")
+    lines[#lines + 1] = "The play button needs Spoken, Spoken Quests, and a voice pack on this character."
+    return table.concat(lines, "\n")
+  end
+  line(true, "Spoken is installed.")
+  local api = SpokenStories() and true or false
+  line(api, api and "This Spoken can draw the play button." or "Update Spoken. This one cannot draw the play button.")
+  if Spoken.PartStatus then
+    local ok, state, words = pcall(Spoken.PartStatus, Spoken, "quests")
+    if ok and type(words) == "string" and words ~= "" then
+      line(state == "ok", words)
+    else
+      line(false, "Spoken Quests did not report its status.")
+    end
+  else
+    local supports = Spoken.Supports and Spoken:Supports("story:quest")
+    line(supports and true or false, supports and "Spoken Quests is installed." or "Spoken Quests is not installed.")
+    if Spoken.IsPartOn then
+      local onOk, on = pcall(Spoken.IsPartOn, Spoken, "quests")
+      on = onOk and on and true or false
+      line(on, on and "Quest voices are switched on." or "Quest voices are switched off in Spoken.")
+    end
+  end
+  local voiced, total = 0, 0
+  if api and ReadMine then ReadMine() end
+  local mine = api and members[MyKey()]
+  if mine and mine.quests then
+    for id in pairs(mine.quests) do
+      total = total + 1
+      local hasOk, has = pcall(Spoken.HasStory, Spoken, "quest", id)
+      if hasOk and has then voiced = voiced + 1 end
+    end
+  end
+  line(voiced > 0, voiced .. " of " .. total .. " quests in your log have a voice line.")
+  lines[#lines + 1] = "Each person sees the button only for quests their own Spoken can voice."
+  return table.concat(lines, "\n")
+end
+
 local function PlayGlyph(button)
   if not button or not button.SetState or not Spoken or not Spoken.IsPlayingStory then return end
   local playing = button.questID and Spoken:IsPlayingStory("quest", button.questID)
@@ -1421,6 +1470,7 @@ local function SyncOptions()
   options.finishedCheck:SetChecked(db.hideFinished and true or false)
   options.lockCheck:SetChecked(db.locked and true or false)
   options.blizzardCheck:SetChecked(db.hideBlizzard and true or false)
+  if options.voice then options.voice:SetText(VoiceReport()) end
 end
 
 local function Check(parent, text, tip, y, onClick)
@@ -1477,7 +1527,7 @@ end
 
 local function BuildOptions()
   options = CreateFrame("Frame", "PartyQuestsOptions", UIParent, "BackdropTemplate")
-  options:SetSize(360, 300)
+  options:SetSize(360, 430)
   options:SetPoint("CENTER")
   options:SetFrameStrata("DIALOG")
   options:EnableMouse(true)
@@ -1524,6 +1574,18 @@ local function BuildOptions()
     db.hideBlizzard = on
     if on then ApplyBlizzardTracker() else RestoreBlizzardTracker() end
   end)
+
+  local voiceTitle = options:CreateFontString(nil, "OVERLAY")
+  voiceTitle:SetPoint("TOPLEFT", 16, -228)
+  Font(voiceTitle, 13, C.gold, false)
+  voiceTitle:SetText("Play button")
+  options.voice = options:CreateFontString(nil, "OVERLAY")
+  options.voice:SetPoint("TOPLEFT", 16, -248)
+  options.voice:SetPoint("RIGHT", -16, 0)
+  options.voice:SetJustifyH("LEFT")
+  options.voice:SetWordWrap(true)
+  if options.voice.SetSpacing then options.voice:SetSpacing(2) end
+  Font(options.voice, 11, C.text, false)
 
   local reset = TextButton(options, "Reset position", 140)
   reset:SetPoint("BOTTOMLEFT", 16, 16)
@@ -2053,8 +2115,10 @@ function Refresh()
       objRow.span = false
       objRow.base = alt and C.rowAlt or C.row
       objRow.bg:SetVertexColor(objRow.base[1], objRow.base[2], objRow.base[3], 1)
+      objRow.label:ClearAllPoints()
+      objRow.label:SetPoint("LEFT", objRow, "LEFT", OBJ_X, 0)
       Font(objRow.label, 12, C.text, false)
-      objRow.label:SetText("  " .. (info.label or "Objective"))
+      objRow.label:SetText(info.label or "Objective")
       local bits = {}
       for c = 1, #roster do
         local text, color = Cell(roster[c], questID, info)
@@ -2066,6 +2130,9 @@ function Refresh()
       objRow.tipTitle = info.label or "Objective"
       objRow.tipBody = table.concat(bits, "\n")
       PlaceColumns(objRow, #roster, nil, labelW, colW)
+      objRow.label:ClearAllPoints()
+      objRow.label:SetPoint("LEFT", objRow, "LEFT", OBJ_X, 0)
+      objRow.label:SetWidth(math.max(24, labelW - OBJ_X - 4))
     end
   end
 

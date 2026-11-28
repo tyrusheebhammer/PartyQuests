@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: Party Quests
 ## Notes: Party quest progress, one column per member and a row per objective. /partyquests
-## Version: 1.6.1
+## Version: 1.6.2
 ## DefaultState: Enabled
 ## SavedVariables: PartyQuestsDB
 
