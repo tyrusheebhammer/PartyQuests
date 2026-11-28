@@ -86,6 +86,8 @@ local seenReady = {}
 local sortMode
 local sortRank
 local SyncSortButtons
+local timerSlots = {}
+local timerAccum = 0
 
 local frame, scroll, content, header, footer, options, grip
 local Refresh, ScheduleRefresh, ScheduleSend
@@ -417,6 +419,87 @@ local function QuestCount(data)
   return n
 end
 
+local function PlainNumber(...)
+  local ok, value = pcall(...)
+  if not ok or type(value) ~= "number" or value <= 0 then return nil end
+  if type(issecretvalue) == "function" then
+    local sok, secret = pcall(issecretvalue, value)
+    if sok and secret then return nil end
+  end
+  return value
+end
+
+local function LogIndex(questID)
+  if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+    return PlainNumber(C_QuestLog.GetLogIndexForQuestID, questID)
+  end
+  if type(GetQuestLogIndexByID) == "function" then
+    return PlainNumber(GetQuestLogIndexByID, questID)
+  end
+end
+
+-- Seconds left on a timed quest. GetTimeAllowed is the remaining time the
+-- quest log counts down, read again whenever the log updates.
+local function QuestTime(questID)
+  local index = LogIndex(questID)
+  local left
+  if index and type(GetQuestLogTimeLeft) == "function" then
+    left = PlainNumber(GetQuestLogTimeLeft, index)
+  end
+  if not left and type(GetQuestTimers) == "function" and type(GetQuestIndexForTimer) == "function" and index then
+    local ok, timers = pcall(function() return { GetQuestTimers() } end)
+    if ok and type(timers) == "table" then
+      for i = 1, #timers do
+        local qindex = PlainNumber(GetQuestIndexForTimer, i)
+        if qindex == index and type(timers[i]) == "number" and timers[i] > 0 then
+          left = timers[i]
+          break
+        end
+      end
+    end
+  end
+  if left then return left end
+  if C_QuestLog and C_QuestLog.GetTimeAllowed then
+    return PlainNumber(C_QuestLog.GetTimeAllowed, questID)
+  end
+end
+
+local function TimeLeft(quest)
+  if not quest or quest.failed or type(quest.timeLeft) ~= "number" or type(quest.timeStamp) ~= "number" then return nil end
+  local left = quest.timeLeft - (GetTime() - quest.timeStamp)
+  if left < 0 then left = 0 end
+  return left
+end
+
+local function TimeBucket(quest)
+  local left = TimeLeft(quest)
+  if not left or left <= 0 then return nil end
+  return math.max(1, math.floor(left / 15) * 15)
+end
+
+local function FormatClock(seconds)
+  seconds = math.floor(seconds + 0.5)
+  if seconds < 0 then seconds = 0 end
+  local minutes = math.floor(seconds / 60)
+  local secs = seconds % 60
+  if minutes >= 60 then
+    return string.format("%d:%02d:%02d", math.floor(minutes / 60), minutes % 60, secs)
+  end
+  return string.format("%d:%02d", minutes, secs)
+end
+
+local function TimerColor(left)
+  if left <= 30 then return C.bad end
+  if left <= 120 then return { 1.00, 0.49, 0.24, 1 } end
+  return C.gold
+end
+
+local function PaintClock(cell, left)
+  local color = TimerColor(left)
+  cell:SetText(FormatClock(left))
+  cell:SetTextColor(color[1], color[2], color[3], color[4] or 1)
+end
+
 local function ReadMine()
   local key = MyKey()
   if not key or not C_QuestLog or not C_QuestLog.GetNumQuestLogEntries then return end
@@ -492,12 +575,15 @@ local function ReadMine()
         end
         if type(level) == "number" then level = math.floor(level) end
         if type(level) ~= "number" or level <= 0 or level > 255 then level = nil end
+        local timeLeft = QuestTime(questID)
         quests[questID] = {
           title = title,
           level = level,
           complete = complete,
           failed = failed,
           objectives = objectives,
+          timeLeft = timeLeft,
+          timeStamp = timeLeft and GetTime() or nil,
         }
         order[#order + 1] = questID
       end
@@ -513,9 +599,14 @@ local function EncodeQuest(id, quest)
   local stamped = false
   local function emit(reset)
     if current ~= "" then
-      if not stamped and quest.level and quest.level > 0 then
-        local withLevel = current .. US .. tostring(quest.level)
-        if #withLevel <= 255 then current = withLevel end
+      if not stamped then
+        local level = quest.level and quest.level > 0 and tostring(quest.level) or nil
+        local bucket = TimeBucket(quest)
+        if level or bucket then
+          local withTime = current .. US .. (level or "0")
+          if bucket then withTime = withTime .. US .. tostring(bucket) end
+          if #withTime <= 255 then current = withTime end
+        end
         stamped = true
       end
       if #current <= 255 then messages[#messages + 1] = current end
@@ -767,12 +858,17 @@ local function OnAddon(prefix, text, channel, sender)
     local level = tonumber(parts[6])
     if level then level = math.floor(level) end
     if not level or level <= 0 or level > 255 then level = nil end
+    local timeLeft = tonumber(parts[7])
+    if timeLeft then timeLeft = math.floor(timeLeft) end
+    if not timeLeft or timeLeft <= 0 or timeLeft > 86400 then timeLeft = nil end
     member.quests[questID] = {
       title = title,
       level = level,
       complete = parts[3] == "1",
       failed = false,
       objectives = ParseObjectives(parts[5]),
+      timeLeft = timeLeft,
+      timeStamp = timeLeft and GetTime() or nil,
     }
     member.staging[questID] = true
   elseif member.quests[questID] then
@@ -2589,6 +2685,17 @@ local function BuildFrame()
   end)
   grip:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 
+  frame:SetScript("OnUpdate", function(_, elapsed)
+    timerAccum = timerAccum + (elapsed or 0)
+    if timerAccum < 0.25 or not timerSlots[1] then return end
+    timerAccum = 0
+    local now = GetTime()
+    for i = 1, #timerSlots do
+      local slot = timerSlots[i]
+      if slot.cell then PaintClock(slot.cell, slot.expires - now) end
+    end
+  end)
+
   frame:SetScript("OnSizeChanged", function(self, w, h)
     if not db or not scroll then return end
     if self.partyQuestsW == w and self.partyQuestsH == h then return end
@@ -2721,7 +2828,11 @@ function Refresh()
   PruneUntracked(roster)
   NoteProgress()
   PullPartyProgress(roster)
-  if not frame:IsShown() then return end
+  if not frame:IsShown() then
+    timerSlots = {}
+    return
+  end
+  timerSlots = {}
   ApplyOpacity()
 
   local cols = #roster
@@ -2879,7 +2990,34 @@ function Refresh()
     if mineQuest and mineQuest.failed then
       row.tipBody = "Failed\n" .. row.tipBody
     end
-    PlaceColumns(row, 0, width - 8, labelW, colW)
+    local clocks, anyClock = {}, false
+    for i = 1, #roster do
+      local left = TimeLeft(QuestBy(roster[i], questID))
+      if left then
+        clocks[i] = left
+        anyClock = true
+      end
+    end
+    if anyClock then
+      row.span = false
+      PlaceColumns(row, #roster, nil, labelW, colW)
+      local lines = {}
+      local now = GetTime()
+      for i = 1, #roster do
+        local left = clocks[i]
+        local cell = row.cells[i]
+        if left then
+          PaintClock(cell, left)
+          timerSlots[#timerSlots + 1] = { cell = cell, expires = now + left }
+          lines[#lines + 1] = roster[i].short .. "  time left " .. FormatClock(left)
+        else
+          cell:SetText("")
+        end
+      end
+      if lines[1] then row.tipBody = table.concat(lines, "\n") .. "\n" .. row.tipBody end
+    else
+      PlaceColumns(row, 0, width - 8, labelW, colW)
+    end
     local nameLimit = labelW - 2
     local voiced = SpokenStories() and Spoken:HasStory("quest", questID)
     if voiced and DressPlay(EnsurePlay(row)) then
