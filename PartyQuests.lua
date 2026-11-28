@@ -1337,7 +1337,26 @@ local function ToggleUntracked(questID)
   ScheduleRefresh()
 end
 
-local function PruneUntracked()
+-- Party-only quests are not in the local log. Dropping their untracked flag
+-- before those members report puts them back in the tracked list after a reload.
+local function GroupMayStillReport(roster)
+  local grouped = (IsInGroup and IsInGroup()) or (IsInRaid and IsInRaid())
+  local others = 0
+  for i = 1, #roster do
+    if roster[i].unit ~= "player" then others = others + 1 end
+  end
+  if grouped and others == 0 then return true end
+  for i = 1, #roster do
+    local person = roster[i]
+    if person.unit ~= "player" then
+      local data = FindMember(person)
+      if not data or not data.seen then return true end
+    end
+  end
+  return false
+end
+
+local function PruneUntracked(roster)
   if type(db.untracked) ~= "table" then return end
   local live = {}
   for _, data in pairs(members) do
@@ -1345,8 +1364,9 @@ local function PruneUntracked()
       for questID in pairs(data.quests) do live[tostring(questID)] = true end
     end
   end
+  local waiting = GroupMayStillReport(roster)
   for key in pairs(db.untracked) do
-    if not live[tostring(key)] then db.untracked[key] = nil end
+    if not live[tostring(key)] and not waiting then db.untracked[key] = nil end
   end
 end
 
@@ -2698,7 +2718,7 @@ function Refresh()
   ApplyBlizzardTracker()
   local roster = Roster()
   Prune(roster)
-  PruneUntracked()
+  PruneUntracked(roster)
   NoteProgress()
   PullPartyProgress(roster)
   if not frame:IsShown() then return end
