@@ -1235,6 +1235,65 @@ local function PlaceColumns(row, count, spanWidth, labelW, colW)
   end
 end
 
+local function SpokenStories()
+  return Spoken and Spoken.HasStory and Spoken.PlayStory and Spoken.StopStory and Spoken.DressBoxButton
+end
+
+local function PlayGlyph(button)
+  if not button or not button.SetState or not Spoken or not Spoken.IsPlayingStory then return end
+  local playing = button.questID and Spoken:IsPlayingStory("quest", button.questID)
+  button:SetState(playing and "stop" or "play")
+end
+
+local function RefreshPlayGlyphs()
+  for i = 1, #rows do
+    local play = rows[i].play
+    if play and play:IsShown() then PlayGlyph(play) end
+  end
+end
+
+local spokenWatch
+local function WatchSpoken()
+  if spokenWatch or not (Spoken and Spoken.RegisterCallback) then return end
+  spokenWatch = true
+  Spoken:RegisterCallback("AUDIO_CHANGED", RefreshPlayGlyphs)
+  Spoken:RegisterCallback("PART_SWITCHED", function() ScheduleRefresh() end)
+  Spoken:RegisterCallback("VOICE_PACKS_LOADED", function() ScheduleRefresh() end)
+end
+
+local function EnsurePlay(row)
+  if row.play then return row.play end
+  local button = CreateFrame("Button", nil, row)
+  button:SetSize(14, 14)
+  button:SetFrameLevel((row:GetFrameLevel() or 0) + 5)
+  row.play = button
+  return button
+end
+
+local function DressPlay(button)
+  if button.dressed or not SpokenStories() then return button.dressed end
+  local ok = pcall(Spoken.DressBoxButton, Spoken, button)
+  if ok and button.SetBox then pcall(button.SetBox, button, "QuestLog-icon-ticksquare", 14, 14) end
+  button.dressed = ok and true or false
+  if not ok then return false end
+  button:SetScript("OnClick", function(self)
+    local id = self.questID
+    if not id or not SpokenStories() then return end
+    if not Spoken:StopStory("quest", id) then Spoken:PlayStory("quest", id) end
+    PlayGlyph(self)
+  end)
+  button:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    local playing = Spoken.IsPlayingStory and self.questID and Spoken:IsPlayingStory("quest", self.questID)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText(playing and "Stop" or "Play", C.gold[1], C.gold[2], C.gold[3])
+    GameTooltip:AddLine("Play this quest's voice line.", C.text[1], C.text[2], C.text[3], true)
+    GameTooltip:Show()
+  end)
+  button:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+  return true
+end
+
 local function AcquireRow()
   local row = CreateFrame("Frame", nil, content)
   row:SetHeight(18)
@@ -1911,6 +1970,10 @@ function Refresh()
     row:SetPoint("RIGHT", content, "RIGHT", 0, 0)
     row.action = nil
     row.questID = nil
+    if row.play then
+      row.play:Hide()
+      row.play.questID = nil
+    end
     row:SetHeight(height)
     y = y + height
     return row
@@ -1945,6 +2008,16 @@ function Refresh()
       row.tipBody = "Failed\n" .. row.tipBody
     end
     PlaceColumns(row, 0, width - 8, labelW, colW)
+    local voiced = SpokenStories() and Spoken:HasStory("quest", questID)
+    if voiced and DressPlay(EnsurePlay(row)) then
+      local play = row.play
+      play.questID = questID
+      play:ClearAllPoints()
+      play:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+      play:Show()
+      PlayGlyph(play)
+      row.label:SetWidth(math.max(40, width - 30))
+    end
 
     local objectives = ObjectiveRows(questID, roster)
     for o = 1, #objectives do
@@ -2046,6 +2119,10 @@ events:SetScript("OnEvent", function(_, event, a, b, c, d)
       ApplyPosition()
       ApplySize()
       RegisterPrefix()
+      WatchSpoken()
+    elseif a == "Spoken" or a == "Spoken_Quests" then
+      WatchSpoken()
+      ScheduleRefresh()
     elseif db and db.hideBlizzard then
       ApplyBlizzardTracker()
     end
@@ -2056,6 +2133,7 @@ events:SetScript("OnEvent", function(_, event, a, b, c, d)
     ApplySize()
     lastGroupSize = (GetNumGroupMembers and GetNumGroupMembers()) or 0
     if db.shown then frame:Show() end
+    WatchSpoken()
     ScheduleRefresh()
     if GroupChannel() then ScheduleHello() end
     After(1, ApplyBlizzardTracker)
