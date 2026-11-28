@@ -2149,6 +2149,14 @@ function Refresh()
     end
     row.label:ClearAllPoints()
     row.label:SetPoint("LEFT", row, "LEFT", 6, 0)
+    row.label:SetJustifyH("LEFT")
+    row.label:SetJustifyV("MIDDLE")
+    row.label:SetWordWrap(false)
+    if row.label.SetNonSpaceWrap then row.label:SetNonSpaceWrap(false) end
+    for i = 1, MAX_COLS do
+      row.cells[i]:SetJustifyV("MIDDLE")
+      row.cells[i]:SetWordWrap(false)
+    end
     row:SetHeight(height)
     y = y + height
     return row
@@ -2213,10 +2221,11 @@ function Refresh()
       objRow.span = false
       objRow.base = alt and C.rowAlt or C.row
       Tint(objRow.bg, objRow.base)
-      objRow.label:ClearAllPoints()
-      objRow.label:SetPoint("LEFT", objRow, "LEFT", OBJ_X, 0)
+      objRow.label:SetJustifyH("LEFT")
+      objRow.label:SetJustifyV("MIDDLE")
+      objRow.label:SetWordWrap(true)
+      if objRow.label.SetNonSpaceWrap then objRow.label:SetNonSpaceWrap(true) end
       Font(objRow.label, 12, C.text, false)
-      objRow.label:SetText(info.label or "Objective")
       local bits = {}
       for c = 1, #roster do
         local text, color = Cell(roster[c], questID, info)
@@ -2228,9 +2237,31 @@ function Refresh()
       objRow.tipTitle = info.label or "Objective"
       objRow.tipBody = table.concat(bits, "\n")
       PlaceColumns(objRow, #roster, nil, labelW, colW)
+      local objW = math.max(24, labelW - OBJ_X - 4)
       objRow.label:ClearAllPoints()
       objRow.label:SetPoint("LEFT", objRow, "LEFT", OBJ_X, 0)
-      objRow.label:SetWidth(math.max(24, labelW - OBJ_X - 4))
+      objRow.label:SetWidth(objW)
+      objRow.label:SetText(info.label or "Objective")
+      local textH = objRow.label:GetStringHeight() or 0
+      if textH < 1 then textH = objRow.label:GetHeight() or 0 end
+      local lineH = (objRow.label.GetLineHeight and objRow.label:GetLineHeight()) or 0
+      local wrapped = (lineH > 1 and textH > lineH * 1.5) or (lineH <= 1 and textH > 18)
+      if wrapped then
+        local rowH = math.ceil(textH + 4)
+        if rowH < 18 then rowH = 18 end
+        objRow:SetHeight(rowH)
+        y = y + (rowH - 18)
+        objRow.label:SetJustifyV("TOP")
+        objRow.label:ClearAllPoints()
+        objRow.label:SetPoint("TOPLEFT", objRow, "TOPLEFT", OBJ_X, -2)
+        for c = 1, #roster do
+          local cell = objRow.cells[c]
+          cell:SetJustifyV("TOP")
+          cell:ClearAllPoints()
+          cell:SetPoint("TOPLEFT", objRow, "TOPLEFT", labelW + (c - 1) * colW, -2)
+          cell:SetWidth(math.max(20, colW - 2))
+        end
+      end
     end
   end
 
