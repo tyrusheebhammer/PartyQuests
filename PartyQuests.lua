@@ -1,0 +1,1558 @@
+-- One column per party member, one row per objective.
+-- Your log is read locally. Other columns arrive as addon messages from party
+-- members running this addon; nothing is written to chat.
+
+local PREFIX = "PartyQuests"
+local US = "\31"
+local BUILD = (type(GetBuildInfo) == "function" and select(4, GetBuildInfo())) or 16001
+local FOREVER = BUILD >= 16000 and BUILD < 20000
+local WHITE = "Interface\\Buttons\\WHITE8x8"
+local BODY = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+local DISPLAY = "Fonts\\MORPHEUS.TTF"
+
+local TITLE_H = 28
+local HEAD_H = 22
+local FOOT_H = 18
+local LABEL_W = 210
+local COL_W = 64
+local MAX_COLS = 5
+local MAX_QUESTS = 40
+local MAX_OBJECTIVES = 15
+
+local C = {
+  bg = { 0.055, 0.050, 0.045, 0.94 },
+  panel = { 0.085, 0.077, 0.068, 0.97 },
+  row = { 0.115, 0.105, 0.090, 1 },
+  rowAlt = { 0.098, 0.088, 0.074, 1 },
+  quest = { 0.168, 0.128, 0.062, 1 },
+  rowHi = { 0.210, 0.165, 0.085, 1 },
+  border = { 0.420, 0.330, 0.150, 0.95 },
+  gold = { 0.851, 0.643, 0.255, 1 },
+  goldDim = { 0.620, 0.500, 0.280, 1 },
+  text = { 0.910, 0.863, 0.753, 1 },
+  muted = { 0.635, 0.573, 0.478, 1 },
+  dim = { 0.478, 0.435, 0.361, 1 },
+  good = { 0.435, 0.827, 0.478, 1 },
+  bad = { 0.770, 0.300, 0.220, 1 },
+}
+
+local DEFAULTS = {
+  point = "TOPRIGHT",
+  relPoint = "TOPRIGHT",
+  x = -24,
+  y = -220,
+  locked = false,
+  shown = true,
+  onlyShared = false,
+  hideFinished = false,
+  hideBlizzard = false,
+}
+
+local db
+local members = {}
+local rows = {}
+local lastPayload = ""
+local queue, qPos = {}, 1
+local pendingQueue
+local pumping = false
+local sentQuest = {}
+local baselineReady = false
+local sendScheduled, forceNext = false, false
+local refreshScheduled = false
+local helloScheduled = false
+local lastGroupSize = 0
+local playerLevelOverride
+
+local frame, scroll, content, header, footer, options
+local Refresh, ScheduleRefresh, ScheduleSend
+
+local function After(seconds, fn)
+  if C_Timer and C_Timer.After then
+    C_Timer.After(seconds, fn)
+  else
+    fn()
+  end
+end
+
+local function InitDB()
+  if type(PartyQuestsDB) ~= "table" then PartyQuestsDB = {} end
+  db = PartyQuestsDB
+  for key, value in pairs(DEFAULTS) do
+    if db[key] == nil then db[key] = value end
+  end
+  if type(db.x) ~= "number" then db.x = DEFAULTS.x end
+  if type(db.y) ~= "number" then db.y = DEFAULTS.y end
+  if type(db.point) ~= "string" then db.point = DEFAULTS.point end
+  if type(db.relPoint) ~= "string" then db.relPoint = DEFAULTS.relPoint end
+end
+
+local function Font(fs, size, color, display)
+  if not fs then return end
+  local path = display and DISPLAY or BODY
+  local ok = fs:SetFont(path, size, "")
+  if not ok then fs:SetFont(BODY, size, "") end
+  local c = color or C.text
+  fs:SetTextColor(c[1], c[2], c[3], c[4] or 1)
+  if fs.SetShadowColor then
+    fs:SetShadowColor(0, 0, 0, 0.9)
+    fs:SetShadowOffset(1, -1)
+  end
+end
+
+local function Paint(target, color, border)
+  if not target or not target.SetBackdrop then return end
+  target:SetBackdrop({ bgFile = WHITE, edgeFile = WHITE, edgeSize = 1 })
+  local c = color or C.bg
+  target:SetBackdropColor(c[1], c[2], c[3], c[4] or 1)
+  local b = border or C.border
+  target:SetBackdropBorderColor(b[1], b[2], b[3], b[4] or 1)
+end
+
+local function Solid(parent, layer, color)
+  local tex = parent:CreateTexture(nil, layer or "BACKGROUND")
+  tex:SetTexture(WHITE)
+  tex:SetVertexColor(color[1], color[2], color[3], color[4] or 1)
+  return tex
+end
+
+local function Trim(text)
+  return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function Clean(text, maxLen)
+  if type(text) ~= "string" then return "" end
+  text = text:gsub("|H.-|h(.-)|h", "%1")
+  text = text:gsub("|c%x%x%x%x%x%x%x%x", "")
+  text = text:gsub("|r", "")
+  text = text:gsub("|T.-|t", "")
+  text = text:gsub("|n", " ")
+  text = text:gsub("|", "")
+  text = text:gsub("%c", " ")
+  text = text:gsub("%s+", " ")
+  text = Trim(text)
+  if maxLen and #text > maxLen then text = text:sub(1, maxLen) end
+  return text
+end
+
+local function ObjectiveLabel(text)
+  text = Clean(text, 180)
+  text = text:gsub("^%d+%s*/%s*%d+%s+", "")
+  text = text:gsub("^%d+%%%s+", "")
+  text = text:gsub(":%s*%d+%s*/%s*%d+%s*$", "")
+  text = text:gsub("%s*%(%s*%d+%s*/%s*%d+%s*%)%s*$", "")
+  text = text:gsub("%s*%d+%%%s*$", "")
+  text = Trim(text)
+  if text == "" then text = "Objective" end
+  return text
+end
+
+local function WireLabel(text)
+  text = ObjectiveLabel(text)
+  text = text:gsub("[;/]", " ")
+  text = Trim(text)
+  if #text > 60 then text = text:sub(1, 60) end
+  if text == "" then text = "Objective" end
+  return text
+end
+
+local function ClampCount(n)
+  n = tonumber(n) or 0
+  if n < 0 then n = 0 end
+  if n > 99999 then n = 99999 end
+  return math.floor(n)
+end
+
+-- Forever chat and addon messages use "First Surname". UnitName on someone
+-- else returns those two words separately; UnitName("player") is already joined.
+local function UnitChatName(unit)
+  if not UnitName then return nil end
+  local name, second = UnitName(unit)
+  if not name or name == "" or name == UNKNOWNOBJECT then return nil end
+  if second and second ~= "" and not name:find(" ", 1, true) and not name:find("-", 1, true) then
+    if FOREVER then return name .. " " .. second end
+    return name .. "-" .. second
+  end
+  return name
+end
+
+local function MyKey()
+  return UnitChatName("player")
+end
+
+local function ShortName(name)
+  return (name and name:match("^([^%-]+)")) or name or ""
+end
+
+local function Flat(name)
+  if type(name) ~= "string" then return "" end
+  name = name:lower():gsub("^%s+", ""):gsub("%s+$", "")
+  name = name:gsub("%s+", " "):gsub("-", " ")
+  return name
+end
+
+local function SamePerson(a, b)
+  if not a or not b then return false end
+  if Flat(a) == Flat(b) then return true end
+  if FOREVER then return false end
+  local function head(s)
+    return (Flat(s):match("^([^ ]+)")) or ""
+  end
+  if head(a) == "" or head(a) ~= head(b) then return false end
+  local aRest = Flat(a):match("^[^ ]+ (.+)$")
+  local bRest = Flat(b):match("^[^ ]+ (.+)$")
+  if not aRest or not bRest then return true end
+  return aRest:gsub("%s+", "") == bRest:gsub("%s+", "")
+end
+
+local function IsSelf(sender)
+  local me = MyKey()
+  return me and sender and SamePerson(sender, me) or false
+end
+
+local function GroupChannel()
+  if not IsInGroup or not IsInGroup() then return nil end
+  if LE_PARTY_CATEGORY_INSTANCE and IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then
+    return "INSTANCE_CHAT"
+  end
+  if IsInRaid and IsInRaid() then return "RAID" end
+  return "PARTY"
+end
+
+local function RegisterPrefix()
+  if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+    pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
+  elseif RegisterAddonMessagePrefix then
+    pcall(RegisterAddonMessagePrefix, PREFIX)
+  end
+end
+
+local THROTTLE = (Enum and Enum.SendAddonMessageResult and Enum.SendAddonMessageResult.AddonMessageThrottle) or 3
+local NOT_IN_GROUP = (Enum and Enum.SendAddonMessageResult and Enum.SendAddonMessageResult.NotInGroup) or 5
+
+local function SendRaw(text)
+  local channel = GroupChannel()
+  if type(text) ~= "string" or text == "" or #text > 255 then return true, "drop" end
+  if not channel then return true, NOT_IN_GROUP end
+  if C_ChatInfo and C_ChatInfo.SendAddonMessage then
+    return pcall(C_ChatInfo.SendAddonMessage, PREFIX, text, channel)
+  end
+  if SendAddonMessage then
+    return pcall(SendAddonMessage, PREFIX, text, channel)
+  end
+  return false
+end
+
+local function Pump()
+  pumping = false
+  if not GroupChannel() then
+    queue, qPos, pendingQueue = {}, 1, nil
+    return
+  end
+  local sent, throttled = 0, false
+  while queue[qPos] and sent < 5 do
+    local ok, result = SendRaw(queue[qPos])
+    if not ok or result == THROTTLE then
+      throttled = true
+      break
+    end
+    qPos = qPos + 1
+    sent = sent + 1
+    if result == NOT_IN_GROUP then
+      queue, qPos, pendingQueue = {}, 1, nil
+      return
+    end
+  end
+  if queue[qPos] then
+    pumping = true
+    After(throttled and 0.75 or 0.2, Pump)
+    return
+  end
+  queue, qPos = {}, 1
+  if pendingQueue then
+    queue, qPos = pendingQueue, 1
+    pendingQueue = nil
+    pumping = true
+    After(0.05, Pump)
+  end
+end
+
+-- A newer snapshot waits until the one already on the wire finishes.
+-- Replacing it mid-send was dropping the closing message, so party columns
+-- never left the waiting state.
+local function ReplaceQueue(messages)
+  if not messages or not messages[1] then return end
+  if pumping then
+    pendingQueue = messages
+    return
+  end
+  queue, qPos = messages, 1
+  pumping = true
+  After(0.05, Pump)
+end
+
+local function Roster()
+  local list, seen = {}, {}
+  local function add(unit)
+    if not UnitExists(unit) or #list >= MAX_COLS then return end
+    local chatName = UnitChatName(unit)
+    if not chatName then return end
+    if seen[Flat(chatName)] then return end
+    seen[Flat(chatName)] = true
+    local _, classFile = UnitClass(unit)
+    local online = true
+    if unit ~= "player" and UnitIsConnected then online = UnitIsConnected(unit) and true or false end
+    list[#list + 1] = {
+      unit = unit,
+      key = chatName,
+      short = chatName,
+      class = classFile,
+      online = online,
+    }
+  end
+
+  add("player")
+  if IsInRaid and IsInRaid() then
+    local mySub, n = 1, (GetNumGroupMembers and GetNumGroupMembers()) or 0
+    for i = 1, n do
+      local _, _, subgroup = GetRaidRosterInfo(i)
+      if UnitIsUnit("raid" .. i, "player") then
+        mySub = subgroup or 1
+        break
+      end
+    end
+    for i = 1, n do
+      local _, _, subgroup = GetRaidRosterInfo(i)
+      if subgroup == mySub then add("raid" .. i) end
+    end
+    if #list == 1 then
+      for i = 1, n do add("raid" .. i) end
+    end
+  else
+    local n = 0
+    if GetNumSubgroupMembers then n = GetNumSubgroupMembers() or 0
+    elseif GetNumPartyMembers then n = GetNumPartyMembers() or 0 end
+    for i = 1, n do add("party" .. i) end
+  end
+  return list
+end
+
+local function FindMember(person)
+  if not person then return nil end
+  if person.unit == "player" then return members[MyKey()] end
+  if members[person.key] then return members[person.key] end
+  for key, data in pairs(members) do
+    if SamePerson(key, person.key) or SamePerson(key, person.short) then return data end
+  end
+end
+
+local function Prune(roster)
+  local mine = MyKey()
+  local drop = {}
+  for key in pairs(members) do
+    if key ~= mine and not SamePerson(key, mine) then
+      local keep = false
+      for i = 1, #roster do
+        if SamePerson(key, roster[i].key) or SamePerson(key, roster[i].short) then
+          keep = true
+          break
+        end
+      end
+      if not keep then drop[#drop + 1] = key end
+    end
+  end
+  for i = 1, #drop do
+    members[drop[i]] = nil
+  end
+end
+
+local function QuestCount(data)
+  local n = 0
+  for _ in pairs(data.quests) do n = n + 1 end
+  return n
+end
+
+local function ReadMine()
+  local key = MyKey()
+  if not key or not C_QuestLog or not C_QuestLog.GetNumQuestLogEntries then return end
+  local quests, order = {}, {}
+  local n = C_QuestLog.GetNumQuestLogEntries() or 0
+  for index = 1, n do
+    local info = C_QuestLog.GetInfo(index)
+    local questID = info and info.questID
+    if info and not info.isHeader and type(questID) == "number" and questID > 0 then
+      local world = false
+      if C_QuestLog.IsWorldQuest then
+        local ok, isWorld = pcall(C_QuestLog.IsWorldQuest, questID)
+        world = ok and isWorld and true or false
+      end
+      if not world and #order < MAX_QUESTS then
+        local objectives = {}
+        local ok, raw = pcall(C_QuestLog.GetQuestObjectives, questID)
+        if ok and type(raw) == "table" then
+          for i, objective in ipairs(raw) do
+            if #objectives >= MAX_OBJECTIVES then break end
+            if type(objective) == "table" then
+              local text, required, fulfilled, finished, objType
+              pcall(function()
+                text = objective.text
+                required = objective.numRequired
+                fulfilled = objective.numFulfilled
+                finished = objective.finished
+                objType = objective.type
+              end)
+              local got, need
+              if type(text) == "string" then
+                got, need = text:match("(%d+)%s*/%s*(%d+)")
+                got, need = tonumber(got), tonumber(need)
+              end
+              if got and need and need > 0 then
+                fulfilled, required = got, need
+              else
+                fulfilled, required = ClampCount(fulfilled), ClampCount(required)
+              end
+              local done = finished == true or (required > 0 and fulfilled >= required)
+              objectives[#objectives + 1] = {
+                index = i,
+                fulfilled = fulfilled,
+                required = required,
+                done = done,
+                kind = objType == "progressbar" and "p" or "o",
+                label = ObjectiveLabel(text),
+              }
+            end
+          end
+        end
+        local complete = false
+        if C_QuestLog.IsComplete then
+          local cok, isComplete = pcall(C_QuestLog.IsComplete, questID)
+          complete = cok and isComplete and true or false
+        end
+        if not complete and info.isComplete then complete = true end
+        local failed = false
+        if C_QuestLog.IsFailed then
+          local fok, isFailed = pcall(C_QuestLog.IsFailed, questID)
+          failed = fok and isFailed and true or false
+        end
+        local title = Clean(info.title, 80)
+        if title == "" then title = "Quest " .. questID end
+        local level
+        if C_QuestLog.GetQuestDifficultyLevel then
+          local lok, value = pcall(C_QuestLog.GetQuestDifficultyLevel, questID)
+          if lok and type(value) == "number" then level = value end
+        end
+        if type(level) ~= "number" or level <= 0 then
+          if type(info.difficultyLevel) == "number" then level = info.difficultyLevel end
+          if (type(level) ~= "number" or level <= 0) and type(info.level) == "number" then level = info.level end
+        end
+        if type(level) == "number" then level = math.floor(level) end
+        if type(level) ~= "number" or level <= 0 or level > 255 then level = nil end
+        quests[questID] = {
+          title = title,
+          level = level,
+          complete = complete,
+          failed = failed,
+          objectives = objectives,
+        }
+        order[#order + 1] = questID
+      end
+    end
+  end
+  members[key] = { quests = quests, order = order, seen = true }
+end
+
+local function EncodeQuest(id, quest)
+  local messages = {}
+  local head = table.concat({ "Q", tostring(id), quest.complete and "1" or "0", Clean(quest.title, 80) }, US) .. US
+  local current = head
+  local stamped = false
+  local function emit(reset)
+    if current ~= "" then
+      if not stamped and quest.level and quest.level > 0 then
+        local withLevel = current .. US .. tostring(quest.level)
+        if #withLevel <= 255 then current = withLevel end
+        stamped = true
+      end
+      if #current <= 255 then messages[#messages + 1] = current end
+    end
+    current = reset or ""
+  end
+  for o = 1, #quest.objectives do
+    local obj = quest.objectives[o]
+    local piece = string.format(
+      "%d/%d/%d/%d/%s/%s;",
+      obj.index, obj.fulfilled, obj.required, obj.done and 1 or 0,
+      obj.kind == "p" and "p" or "o", WireLabel(obj.label)
+    )
+    if #current + #piece > 240 then
+      emit("A" .. US .. tostring(id) .. US .. piece)
+    else
+      current = current .. piece
+    end
+  end
+  emit()
+  return messages
+end
+
+local function QuestWire(id, quest)
+  return table.concat(EncodeQuest(id, quest), "\n")
+end
+
+local function EncodeSnapshot(mine)
+  local messages = { "B" }
+  if mine then
+    for i = 1, #mine.order do
+      local id = mine.order[i]
+      local quest = mine.quests[id]
+      if quest then
+        local packed = EncodeQuest(id, quest)
+        for m = 1, #packed do messages[#messages + 1] = packed[m] end
+      end
+    end
+  end
+  messages[#messages + 1] = "D"
+  return messages
+end
+
+local function EncodeDelta(mine)
+  local messages, seen = {}, {}
+  for i = 1, #mine.order do
+    local id = mine.order[i]
+    local quest = mine.quests[id]
+    if quest then
+      seen[id] = true
+      local wire = QuestWire(id, quest)
+      if sentQuest[id] ~= wire then
+        local packed = EncodeQuest(id, quest)
+        for m = 1, #packed do messages[#messages + 1] = packed[m] end
+        sentQuest[id] = wire
+      end
+    end
+  end
+  local gone = {}
+  for id in pairs(sentQuest) do
+    if not seen[id] then gone[#gone + 1] = id end
+  end
+  for i = 1, #gone do
+    messages[#messages + 1] = "R" .. US .. tostring(gone[i])
+    sentQuest[gone[i]] = nil
+  end
+  return messages
+end
+
+local function SplitFields(text)
+  local parts, start = {}, 1
+  while true do
+    local from, to = text:find(US, start, true)
+    if not from then
+      parts[#parts + 1] = text:sub(start)
+      break
+    end
+    parts[#parts + 1] = text:sub(start, from - 1)
+    start = to + 1
+  end
+  return parts
+end
+
+local function ParseObjectives(blob)
+  local list = {}
+  if type(blob) ~= "string" or blob == "" then return list end
+  for piece in blob:gmatch("[^;]+") do
+    if #list >= MAX_OBJECTIVES then break end
+    local index, fulfilled, required, done, kind, label =
+      piece:match("^(%d+)/(%d+)/(%d+)/([01])/([op])/(.*)$")
+    if index then
+      label = Clean(label, 60)
+      if label == "" then label = "Objective" end
+      list[#list + 1] = {
+        index = tonumber(index),
+        fulfilled = ClampCount(fulfilled),
+        required = ClampCount(required),
+        done = done == "1",
+        kind = kind,
+        label = label,
+      }
+    end
+  end
+  return list
+end
+
+local function EnsureMember(sender)
+  local found
+  for key, data in pairs(members) do
+    if SamePerson(key, sender) then found = data break end
+  end
+  if found then return found end
+  local created = { quests = {}, seen = false }
+  members[sender] = created
+  return created
+end
+
+local function SenderInGroup(sender)
+  if UnitInParty and (UnitInParty(sender) or UnitInParty(ShortName(sender))) then return true end
+  if UnitInRaid and (UnitInRaid(sender) or UnitInRaid(ShortName(sender))) then return true end
+  local roster = Roster()
+  for i = 1, #roster do
+    if roster[i].unit ~= "player" and (SamePerson(sender, roster[i].key) or SamePerson(sender, roster[i].short)) then
+      return true
+    end
+  end
+  return false
+end
+
+local function OnAddon(prefix, text, channel, sender)
+  if prefix ~= PREFIX or type(text) ~= "string" or type(sender) ~= "string" then return end
+  if IsSelf(sender) then return end
+  local grouped = channel == "PARTY" or channel == "RAID" or channel == "INSTANCE_CHAT"
+  if not grouped and not SenderInGroup(sender) then return end
+  if text == "H" then
+    ScheduleSend(true)
+    return
+  end
+  local member = EnsureMember(sender)
+  if text == "B" then
+    member.staging = {}
+    return
+  end
+  if text == "D" then
+    local stage = member.staging
+    if not stage then return end
+    local drop = {}
+    for id in pairs(member.quests) do
+      if not stage[id] then drop[#drop + 1] = id end
+    end
+    for i = 1, #drop do member.quests[drop[i]] = nil end
+    member.seen = true
+    member.staging = nil
+    ScheduleRefresh()
+    return
+  end
+
+  local parts = SplitFields(text)
+  local kind, questID = parts[1], tonumber(parts[2])
+  if not questID or questID <= 0 or questID > 100000000 then return end
+  if kind == "R" then
+    member.quests[questID] = nil
+    member.seen = true
+    ScheduleRefresh()
+    return
+  end
+  if kind ~= "Q" and kind ~= "A" then return end
+  member.staging = member.staging or {}
+  if kind == "Q" then
+    if not member.quests[questID] and QuestCount(member) >= MAX_QUESTS then return end
+    local title = Clean(parts[4], 80)
+    if title == "" then title = "Quest " .. questID end
+    local level = tonumber(parts[6])
+    if level then level = math.floor(level) end
+    if not level or level <= 0 or level > 255 then level = nil end
+    member.quests[questID] = {
+      title = title,
+      level = level,
+      complete = parts[3] == "1",
+      failed = false,
+      objectives = ParseObjectives(parts[5]),
+    }
+    member.staging[questID] = true
+  elseif member.quests[questID] then
+    local quest = member.quests[questID]
+    local extra = ParseObjectives(parts[3])
+    for i = 1, #extra do
+      if #quest.objectives >= MAX_OBJECTIVES then break end
+      quest.objectives[#quest.objectives + 1] = extra[i]
+    end
+    member.staging[questID] = true
+  end
+  member.seen = true
+  ScheduleRefresh()
+end
+
+local function ScheduleHello()
+  if helloScheduled then return end
+  helloScheduled = true
+  After(0.8, function()
+    helloScheduled = false
+    if not GroupChannel() then return end
+    SendRaw("H")
+    ScheduleSend(true)
+  end)
+end
+
+function ScheduleSend(force)
+  if force then forceNext = true end
+  if sendScheduled then return end
+  sendScheduled = true
+  After(0.35, function()
+    sendScheduled = false
+    local forceSend = forceNext
+    forceNext = false
+    if not GroupChannel() then return end
+    ReadMine()
+    local mine = members[MyKey()]
+    if not mine then return end
+    if forceSend or not baselineReady then
+      sentQuest = {}
+      for id, quest in pairs(mine.quests) do
+        sentQuest[id] = QuestWire(id, quest)
+      end
+      baselineReady = true
+      ReplaceQueue(EncodeSnapshot(mine))
+    else
+      ReplaceQueue(EncodeDelta(mine))
+    end
+  end)
+end
+
+local function OnLogChanged()
+  ScheduleRefresh()
+  ScheduleSend(false)
+end
+
+local function OnRoster()
+  local size = (GetNumGroupMembers and GetNumGroupMembers()) or 0
+  if size > lastGroupSize and size > 1 then ScheduleHello() end
+  if size <= 1 then
+    lastPayload = ""
+    baselineReady = false
+    sentQuest = {}
+    pendingQueue = nil
+  end
+  lastGroupSize = size
+  ScheduleRefresh()
+end
+
+local function MembersOn(questID, roster)
+  local count, mine = 0, false
+  for i = 1, #roster do
+    local person = roster[i]
+    local data = FindMember(person)
+    if data and data.seen and data.quests[questID] then
+      count = count + 1
+      if person.unit == "player" then mine = true end
+    end
+  end
+  return count, mine
+end
+
+local function AnyPeerSeen(roster)
+  for i = 1, #roster do
+    local person = roster[i]
+    if person.unit ~= "player" then
+      local data = FindMember(person)
+      if data and data.seen then return true end
+    end
+  end
+  return false
+end
+
+local function ShouldShow(questID, roster)
+  local count, mine = MembersOn(questID, roster)
+  if count == 0 then return false end
+  if not db.onlyShared or #roster < 2 then return true end
+  if not AnyPeerSeen(roster) then return mine end
+  return count >= 2
+end
+
+local function QuestBy(person, questID)
+  local data = FindMember(person)
+  if not data or not data.seen then return nil, data end
+  return data.quests[questID], data
+end
+
+local function ObjectiveAt(quest, index)
+  if not quest then return nil end
+  for i = 1, #quest.objectives do
+    if quest.objectives[i].index == index then return quest.objectives[i] end
+  end
+end
+
+local function DisplayQuests(roster)
+  local list, seen = {}, {}
+  local function add(questID)
+    if seen[questID] or not ShouldShow(questID, roster) then return end
+    seen[questID] = true
+    list[#list + 1] = questID
+  end
+  local mine = members[MyKey()]
+  if mine and mine.order then
+    for i = 1, #mine.order do add(mine.order[i]) end
+  end
+  local extras = {}
+  for i = 1, #roster do
+    local person = roster[i]
+    if person.unit ~= "player" then
+      local data = FindMember(person)
+      if data and data.seen then
+        for questID, quest in pairs(data.quests) do
+          if not seen[questID] then
+            extras[#extras + 1] = { id = questID, title = quest.title or "" }
+          end
+        end
+      end
+    end
+  end
+  table.sort(extras, function(a, b)
+    if a.title == b.title then return a.id < b.id end
+    return a.title < b.title
+  end)
+  for i = 1, #extras do add(extras[i].id) end
+  while #list > MAX_QUESTS do table.remove(list) end
+  return list
+end
+
+local function ObjectiveRows(questID, roster)
+  local byIndex = {}
+  for i = 1, #roster do
+    local quest = QuestBy(roster[i], questID)
+    if quest then
+      if #quest.objectives == 0 then
+        local bare = byIndex[0]
+        if not bare then
+          byIndex[0] = { index = 0, label = quest.complete and "Turn in" or "Accepted", kind = "o" }
+        elseif quest.complete then
+          bare.label = "Turn in"
+        end
+      end
+      for o = 1, #quest.objectives do
+        local obj = quest.objectives[o]
+        local have = byIndex[obj.index]
+        if not have then
+          byIndex[obj.index] = { index = obj.index, label = obj.label, kind = obj.kind }
+        elseif roster[i].unit == "player" and obj.label and obj.label ~= "" then
+          have.label = obj.label
+          have.kind = obj.kind
+        end
+      end
+    end
+  end
+  local list = {}
+  for _, obj in pairs(byIndex) do list[#list + 1] = obj end
+  table.sort(list, function(a, b) return a.index < b.index end)
+  if not db.hideFinished then return list end
+  local kept = {}
+  for i = 1, #list do
+    local finished, any = true, false
+    for p = 1, #roster do
+      local quest = QuestBy(roster[p], questID)
+      local obj = ObjectiveAt(quest, list[i].index)
+      if obj then
+        any = true
+        if not obj.done then finished = false break end
+      end
+    end
+    if not (any and finished) then kept[#kept + 1] = list[i] end
+  end
+  if #kept == 0 and #list > 0 then
+    kept[1] = { index = -1, label = "Done", kind = "o", summary = true }
+  end
+  return kept
+end
+
+local function Cell(person, questID, rowInfo)
+  local quest, data = QuestBy(person, questID)
+  if not data or not data.seen then return "...", C.dim end
+  if not quest then return "—", C.dim end
+  if rowInfo.summary then return "Done", C.good end
+  if rowInfo.index == 0 then
+    if quest.complete then return "Yes", C.good end
+    return "No", C.dim
+  end
+  local obj = ObjectiveAt(quest, rowInfo.index)
+  if not obj then return "—", C.dim end
+  local text
+  if obj.kind == "p" then
+    local pct = 0
+    if obj.required > 0 then pct = math.floor(obj.fulfilled / obj.required * 100 + 0.5) end
+    if obj.done then pct = 100 end
+    text = pct .. "%"
+  elseif obj.required > 0 then
+    text = obj.fulfilled .. "/" .. obj.required
+  else
+    text = obj.done and "Done" or "No"
+  end
+  if obj.done then return text, C.good end
+  if obj.fulfilled > 0 then return text, C.text end
+  return text, C.dim
+end
+
+local function ClassColor(person)
+  if person and not person.online then return C.dim end
+  local colors = RAID_CLASS_COLORS
+  local c = colors and person and person.class and colors[person.class]
+  if c then return { c.r, c.g, c.b, 1 } end
+  return C.gold
+end
+
+local function PlaceColumns(row, count, spanWidth)
+  if row.span then
+    row.label:SetWidth(spanWidth or (LABEL_W + COL_W))
+  else
+    row.label:SetWidth(LABEL_W - 10)
+  end
+  for i = 1, MAX_COLS do
+    local cell = row.cells[i]
+    if i <= count and not row.span then
+      cell:Show()
+      cell:ClearAllPoints()
+      cell:SetPoint("LEFT", row, "LEFT", LABEL_W + (i - 1) * COL_W, 0)
+      cell:SetWidth(COL_W - 2)
+    else
+      cell:Hide()
+    end
+  end
+end
+
+local function AcquireRow()
+  local row = CreateFrame("Frame", nil, content)
+  row:SetHeight(18)
+  row.bg = Solid(row, "BACKGROUND", C.row)
+  row.bg:SetAllPoints()
+  row.label = row:CreateFontString(nil, "OVERLAY")
+  row.label:SetPoint("LEFT", 6, 0)
+  row.label:SetJustifyH("LEFT")
+  row.label:SetJustifyV("MIDDLE")
+  row.label:SetWordWrap(false)
+  Font(row.label, 12, C.text, false)
+  row.cells = {}
+  for i = 1, MAX_COLS do
+    local cell = row:CreateFontString(nil, "OVERLAY")
+    cell:SetJustifyH("CENTER")
+    cell:SetJustifyV("MIDDLE")
+    cell:SetWordWrap(false)
+    Font(cell, 12, C.text, false)
+    row.cells[i] = cell
+  end
+  row:EnableMouse(true)
+  row:SetScript("OnEnter", function(self)
+    if self.base then self.bg:SetVertexColor(C.rowHi[1], C.rowHi[2], C.rowHi[3], 1) end
+    if not self.tipTitle or not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText(self.tipTitle, C.gold[1], C.gold[2], C.gold[3])
+    if self.tipBody and self.tipBody ~= "" then
+      for line in self.tipBody:gmatch("[^\n]+") do
+        GameTooltip:AddLine(line, C.text[1], C.text[2], C.text[3], true)
+      end
+    end
+    GameTooltip:Show()
+  end)
+  row:SetScript("OnLeave", function(self)
+    if self.base then self.bg:SetVertexColor(self.base[1], self.base[2], self.base[3], self.base[4] or 1) end
+    if GameTooltip then GameTooltip:Hide() end
+  end)
+  row:SetScript("OnMouseWheel", function(_, delta)
+    if scroll then
+      local range = scroll:GetVerticalScrollRange() or 0
+      local y = scroll:GetVerticalScroll() - delta * 36
+      if y < 0 then y = 0 end
+      if y > range then y = range end
+      scroll:SetVerticalScroll(y)
+    end
+  end)
+  return row
+end
+
+local function StatusText(roster)
+  if #roster < 2 then return "Party members show up here as columns." end
+  local waiting = {}
+  for i = 1, #roster do
+    local person = roster[i]
+    if person.unit ~= "player" then
+      local data = FindMember(person)
+      if not data or not data.seen then waiting[#waiting + 1] = person.short end
+    end
+  end
+  if #waiting > 0 then return "Waiting on " .. table.concat(waiting, ", ") end
+  return ""
+end
+
+local function ApplyPosition()
+  frame:ClearAllPoints()
+  frame:SetPoint(db.point, UIParent, db.relPoint, db.x, db.y)
+end
+
+local function SavePosition()
+  local point, _, relPoint, x, y = frame:GetPoint(1)
+  if point and relPoint and type(x) == "number" and type(y) == "number" then
+    db.point, db.relPoint, db.x, db.y = point, relPoint, x, y
+  end
+end
+
+local function SyncOptions()
+  if not options then return end
+  options.showCheck:SetChecked(db.shown and true or false)
+  options.sharedCheck:SetChecked(db.onlyShared and true or false)
+  options.finishedCheck:SetChecked(db.hideFinished and true or false)
+  options.lockCheck:SetChecked(db.locked and true or false)
+  options.blizzardCheck:SetChecked(db.hideBlizzard and true or false)
+end
+
+local function Check(parent, text, tip, y, onClick)
+  local box = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+  box:SetSize(24, 24)
+  box:SetPoint("TOPLEFT", 16, y)
+  if box.Text then box.Text:SetText("") end
+  local label = box:CreateFontString(nil, "OVERLAY")
+  label:SetPoint("LEFT", box, "RIGHT", 4, 0)
+  label:SetJustifyH("LEFT")
+  Font(label, 13, C.text, false)
+  label:SetText(text)
+  box:SetScript("OnClick", function(self)
+    onClick(self:GetChecked() and true or false)
+  end)
+  box:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText(text, C.gold[1], C.gold[2], C.gold[3])
+    GameTooltip:AddLine(tip, C.text[1], C.text[2], C.text[3], true)
+    GameTooltip:Show()
+  end)
+  box:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+  return box
+end
+
+local function TextButton(parent, text, width)
+  local button = CreateFrame("Button", nil, parent, "BackdropTemplate")
+  button:SetSize(width, 22)
+  Paint(button, C.row, C.border)
+  local label = button:CreateFontString(nil, "OVERLAY")
+  label:SetPoint("CENTER")
+  Font(label, 12, C.text, false)
+  label:SetText(text)
+  button:SetScript("OnEnter", function(self)
+    self:SetBackdropColor(C.rowHi[1], C.rowHi[2], C.rowHi[3], 1)
+    self:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 1)
+    label:SetTextColor(C.gold[1], C.gold[2], C.gold[3], 1)
+  end)
+  button:SetScript("OnLeave", function(self)
+    self:SetBackdropColor(C.row[1], C.row[2], C.row[3], 1)
+    self:SetBackdropBorderColor(C.border[1], C.border[2], C.border[3], C.border[4])
+    label:SetTextColor(C.text[1], C.text[2], C.text[3], 1)
+  end)
+  return button
+end
+
+local function OpenOptions()
+  InitDB()
+  if not options then return end
+  SyncOptions()
+  options:Show()
+end
+
+local function BuildOptions()
+  options = CreateFrame("Frame", "PartyQuestsOptions", UIParent, "BackdropTemplate")
+  options:SetSize(360, 300)
+  options:SetPoint("CENTER")
+  options:SetFrameStrata("DIALOG")
+  options:EnableMouse(true)
+  options:SetClampedToScreen(true)
+  options:Hide()
+  Paint(options, C.panel, C.border)
+  if UISpecialFrames then
+    local listed = false
+    for i = 1, #UISpecialFrames do
+      if UISpecialFrames[i] == "PartyQuestsOptions" then listed = true break end
+    end
+    if not listed then tinsert(UISpecialFrames, "PartyQuestsOptions") end
+  end
+
+  local title = options:CreateFontString(nil, "OVERLAY")
+  title:SetPoint("TOPLEFT", 16, -14)
+  Font(title, 16, C.gold, true)
+  title:SetText("Party Quests")
+
+  local note = options:CreateFontString(nil, "OVERLAY")
+  note:SetPoint("TOPLEFT", 16, -36)
+  note:SetPoint("RIGHT", -16, 0)
+  note:SetJustifyH("LEFT")
+  Font(note, 11, C.muted, false)
+  note:SetText("Each party member is a column. They need this addon too.")
+
+  options.showCheck = Check(options, "Show the tracker", "The window is on screen when you log in.", -64, function(on)
+    db.shown = on
+    if on then frame:Show() else frame:Hide() end
+  end)
+  options.sharedCheck = Check(options, "Only quests shared with the party", "List a quest when at least two of you are on it.", -96, function(on)
+    db.onlyShared = on
+    ScheduleRefresh()
+  end)
+  options.finishedCheck = Check(options, "Hide finished objectives", "Collapse an objective once everyone on the quest has finished it.", -128, function(on)
+    db.hideFinished = on
+    ScheduleRefresh()
+  end)
+  options.lockCheck = Check(options, "Lock position", "Keep the window where it is.", -160, function(on)
+    db.locked = on
+  end)
+  options.blizzardCheck = Check(options, "Hide the Blizzard tracker", "Hide the default quest tracker so this window is the one on screen.", -192, function(on)
+    db.hideBlizzard = on
+    if on then ApplyBlizzardTracker() else RestoreBlizzardTracker() end
+  end)
+
+  local reset = TextButton(options, "Reset position", 140)
+  reset:SetPoint("BOTTOMLEFT", 16, 16)
+  reset:SetScript("OnClick", function()
+    db.point, db.relPoint, db.x, db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
+    ApplyPosition()
+  end)
+  local close = TextButton(options, "Close", 90)
+  close:SetPoint("BOTTOMRIGHT", -16, 16)
+  close:SetScript("OnClick", function() options:Hide() end)
+  options:SetScript("OnShow", SyncOptions)
+end
+
+local function BuildFrame()
+  frame = CreateFrame("Frame", "PartyQuestsFrame", UIParent, "BackdropTemplate")
+  frame:SetSize(LABEL_W + COL_W + 40, 160)
+  frame:SetFrameStrata("MEDIUM")
+  frame:SetClampedToScreen(true)
+  frame:SetMovable(true)
+  frame:EnableMouse(true)
+  frame:Hide()
+  Paint(frame, C.bg, C.border)
+
+  local title = frame:CreateFontString(nil, "OVERLAY")
+  title:SetPoint("TOPLEFT", 12, -7)
+  Font(title, 15, C.gold, true)
+  title:SetText("Party Quests")
+
+  local drag = CreateFrame("Button", nil, frame)
+  drag:SetPoint("TOPLEFT", 0, 0)
+  drag:SetPoint("TOPRIGHT", -26, 0)
+  drag:SetHeight(TITLE_H)
+  drag:RegisterForDrag("LeftButton")
+  drag:RegisterForClicks("RightButtonUp")
+  drag:SetScript("OnDragStart", function()
+    if not db or db.locked then return end
+    frame:StartMoving()
+  end)
+  drag:SetScript("OnDragStop", function()
+    frame:StopMovingOrSizing()
+    if db then SavePosition() end
+  end)
+  drag:SetScript("OnClick", function(_, button)
+    if button == "RightButton" then OpenOptions() end
+  end)
+  drag:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText("Party Quests", C.gold[1], C.gold[2], C.gold[3])
+    local line = (db and db.locked) and "Locked. /partyquests to unlock." or "Drag to move. Right-click for options."
+    GameTooltip:AddLine(line, C.text[1], C.text[2], C.text[3], true)
+    GameTooltip:Show()
+  end)
+  drag:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+
+  local close = CreateFrame("Button", nil, frame)
+  close:SetPoint("TOPRIGHT", -4, -4)
+  close:SetSize(20, 20)
+  local closeText = close:CreateFontString(nil, "OVERLAY")
+  closeText:SetPoint("CENTER", 0, 1)
+  Font(closeText, 16, C.gold, false)
+  closeText:SetText("x")
+  close:SetScript("OnClick", function()
+    if db then db.shown = false end
+    frame:Hide()
+    SyncOptions()
+  end)
+  close:SetScript("OnEnter", function() closeText:SetTextColor(C.text[1], C.text[2], C.text[3], 1) end)
+  close:SetScript("OnLeave", function() closeText:SetTextColor(C.gold[1], C.gold[2], C.gold[3], 1) end)
+
+  scroll = CreateFrame("ScrollFrame", "PartyQuestsScroll", frame, "UIPanelScrollFrameTemplate")
+  scroll:SetPoint("TOPLEFT", 6, -(TITLE_H + HEAD_H))
+  scroll:SetPoint("BOTTOMRIGHT", -26, FOOT_H)
+  content = CreateFrame("Frame", nil, scroll)
+  content:SetSize(20, 20)
+  scroll:SetScrollChild(content)
+  scroll:EnableMouseWheel(true)
+  scroll:SetScript("OnMouseWheel", function(self, delta)
+    local range = self:GetVerticalScrollRange() or 0
+    local y = self:GetVerticalScroll() - delta * 36
+    if y < 0 then y = 0 end
+    if y > range then y = range end
+    self:SetVerticalScroll(y)
+  end)
+
+  header = CreateFrame("Frame", nil, frame)
+  header:SetHeight(HEAD_H)
+  header:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 0, 0)
+  header:SetPoint("BOTTOMRIGHT", scroll, "TOPRIGHT", 0, 0)
+  header.label = header:CreateFontString(nil, "OVERLAY")
+  header.label:SetPoint("LEFT", 6, 0)
+  header.label:SetWidth(LABEL_W - 10)
+  header.label:SetJustifyH("LEFT")
+  Font(header.label, 11, C.muted, false)
+  header.label:SetText("Quest")
+  header.cells = {}
+  for i = 1, MAX_COLS do
+    local cell = header:CreateFontString(nil, "OVERLAY")
+    cell:SetJustifyH("CENTER")
+    cell:SetWordWrap(false)
+    Font(cell, 11, C.gold, false)
+    header.cells[i] = cell
+  end
+  local rule = Solid(header, "ARTWORK", C.border)
+  rule:SetPoint("BOTTOMLEFT", 0, 0)
+  rule:SetPoint("BOTTOMRIGHT", 0, 0)
+  rule:SetHeight(1)
+
+  footer = frame:CreateFontString(nil, "OVERLAY")
+  footer:SetPoint("BOTTOMLEFT", 8, 3)
+  footer:SetPoint("BOTTOMRIGHT", -8, 3)
+  footer:SetJustifyH("LEFT")
+  footer:SetWordWrap(false)
+  Font(footer, 11, C.muted, false)
+
+  frame:SetScript("OnShow", function() ScheduleRefresh() end)
+end
+
+local TRACKERS = {
+  "ObjectiveTrackerFrame",
+  "QuestObjectiveTracker",
+  "CampaignQuestObjectiveTracker",
+  "WorldQuestObjectiveTracker",
+  "BonusObjectiveTracker",
+  "AdventureObjectiveTracker",
+  "QuestWatchFrame",
+  "WatchFrame",
+}
+
+local function WatchTracker(tracker)
+  if not tracker or tracker.partyQuestsHide or not tracker.HookScript then return end
+  tracker.partyQuestsHide = true
+  tracker:HookScript("OnShow", function(self)
+    if db and db.hideBlizzard then self:Hide() end
+  end)
+end
+
+local function ApplyBlizzardTracker()
+  if not db or not db.hideBlizzard then return end
+  for i = 1, #TRACKERS do
+    local tracker = _G[TRACKERS[i]]
+    if tracker then
+      WatchTracker(tracker)
+      if tracker.Hide then pcall(tracker.Hide, tracker) end
+    end
+  end
+end
+
+local function RestoreBlizzardTracker()
+  for i = 1, #TRACKERS do
+    local tracker = _G[TRACKERS[i]]
+    if tracker and tracker.Show then pcall(tracker.Show, tracker) end
+  end
+  local parent = _G.ObjectiveTrackerFrame or _G.WatchFrame or _G.QuestWatchFrame
+  if parent and parent.Update then pcall(parent.Update, parent) end
+  if type(ObjectiveTracker_Update) == "function" then pcall(ObjectiveTracker_Update) end
+  if type(QuestWatch_Update) == "function" then pcall(QuestWatch_Update) end
+end
+
+local function PlayerLevel()
+  if playerLevelOverride and playerLevelOverride > 0 then return playerLevelOverride end
+  local level = UnitLevel and UnitLevel("player")
+  if type(level) == "number" and level > 0 then return level end
+  return 1
+end
+
+local function GreenRange(playerLevel)
+  if type(GetQuestGreenRange) == "function" then
+    local ok, range = pcall(GetQuestGreenRange, playerLevel)
+    if (not ok or type(range) ~= "number") then ok, range = pcall(GetQuestGreenRange) end
+    if ok and type(range) == "number" and range >= 0 then return range end
+  end
+  if playerLevel <= 7 then return 5
+  elseif playerLevel <= 9 then return 6
+  elseif playerLevel <= 11 then return 7
+  elseif playerLevel <= 15 then return 8
+  elseif playerLevel <= 19 then return 9
+  elseif playerLevel <= 29 then return 10
+  elseif playerLevel <= 39 then return 11
+  elseif playerLevel <= 44 then return 12
+  elseif playerLevel <= 49 then return 13
+  elseif playerLevel <= 54 then return 14
+  elseif playerLevel <= 59 then return 15
+  else return 16 + math.floor((playerLevel - 60) / 5) end
+end
+
+local function Mix(a, b)
+  return { (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5, (a[3] + b[3]) * 0.5, 1 }
+end
+
+local DIFF = {
+  gray = { 0.50, 0.50, 0.50, 1 },
+  green = { 0.25, 0.75, 0.25, 1 },
+  yellow = { 1.00, 0.82, 0.00, 1 },
+  orange = { 1.00, 0.49, 0.24, 1 },
+  red = { 1.00, 0.20, 0.20, 1 },
+}
+DIFF.grayGreen = Mix(DIFF.gray, DIFF.green)
+DIFF.greenYellow = Mix(DIFF.green, DIFF.yellow)
+DIFF.yellowOrange = Mix(DIFF.yellow, DIFF.orange)
+DIFF.orangeRed = Mix(DIFF.orange, DIFF.red)
+
+-- One blended step between each of the usual quest colors, so a level
+-- change never jumps the whole way from gray to green, or yellow to orange.
+local function DifficultyColor(questLevel)
+  if type(questLevel) ~= "number" or questLevel <= 0 then return nil end
+  local diff = questLevel - PlayerLevel()
+  local green = GreenRange(PlayerLevel())
+  if green < 1 then green = 1 end
+  if diff >= 6 then return DIFF.red end
+  if diff >= 5 then return DIFF.orangeRed end
+  if diff >= 4 then return DIFF.orange end
+  if diff >= 3 then return DIFF.yellowOrange end
+  if diff >= -1 then return DIFF.yellow end
+  if diff >= -2 then return DIFF.greenYellow end
+  if diff > -green then return DIFF.green end
+  if diff >= -green then return DIFF.grayGreen end
+  return DIFF.gray
+end
+
+function ScheduleRefresh()
+  if refreshScheduled then return end
+  refreshScheduled = true
+  After(0.12, function()
+    refreshScheduled = false
+    Refresh()
+  end)
+end
+
+function Refresh()
+  if not db then InitDB() end
+  ReadMine()
+  ApplyBlizzardTracker()
+  local roster = Roster()
+  Prune(roster)
+  if not frame:IsShown() then return end
+
+  local cols = #roster
+  if cols < 1 then cols = 1 end
+  frame:SetWidth(LABEL_W + cols * COL_W + 40)
+
+  header.label:SetWidth(LABEL_W - 10)
+  for i = 1, MAX_COLS do
+    local cell = header.cells[i]
+    local person = roster[i]
+    if person then
+      cell:Show()
+      cell:ClearAllPoints()
+      cell:SetPoint("LEFT", header, "LEFT", LABEL_W + (i - 1) * COL_W, 1)
+      cell:SetWidth(COL_W - 2)
+      Font(cell, 11, ClassColor(person), false)
+      cell:SetText(person.short)
+    else
+      cell:Hide()
+    end
+  end
+
+  local width = scroll:GetWidth()
+  if not width or width < 20 then width = LABEL_W + cols * COL_W end
+  content:SetWidth(width)
+
+  local quests = DisplayQuests(roster)
+  local y, used, alt = 0, 0, false
+  local function nextRow(height)
+    used = used + 1
+    local row = rows[used]
+    if not row then
+      row = AcquireRow()
+      rows[used] = row
+    end
+    row:Show()
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -y)
+    row:SetPoint("RIGHT", content, "RIGHT", 0, 0)
+    row:SetHeight(height)
+    y = y + height
+    return row
+  end
+
+  if #quests == 0 then
+    local row = nextRow(28)
+    row.span = true
+    row.base = C.bg
+    row.bg:SetVertexColor(C.bg[1], C.bg[2], C.bg[3], 1)
+    Font(row.label, 12, C.muted, false)
+    local empty = "No quests in your log."
+    if #roster >= 2 and AnyPeerSeen(roster) and db.onlyShared then
+      empty = "No quests in common with the party."
+    elseif #roster >= 2 and AnyPeerSeen(roster) then
+      empty = "No quests in the party."
+    end
+    row.label:SetText(empty)
+    row.tipTitle, row.tipBody = nil, nil
+    PlaceColumns(row, 0, LABEL_W + cols * COL_W - 8)
+  end
+
+  for q = 1, #quests do
+    local questID = quests[q]
+    local mineQuest
+    for i = 1, #roster do
+      if roster[i].unit == "player" then
+        mineQuest = QuestBy(roster[i], questID)
+        break
+      end
+    end
+    local title = (mineQuest and mineQuest.title) or "Quest"
+    local haveMine = mineQuest ~= nil
+    local level = mineQuest and mineQuest.level
+    if not haveMine then
+      for i = 1, #roster do
+        if roster[i].unit ~= "player" then
+          local quest = QuestBy(roster[i], questID)
+          if quest and quest.title and quest.title ~= "" then
+            title = quest.title
+            if not level and quest.level then level = quest.level end
+            break
+          end
+        end
+      end
+    end
+    if not level then
+      for i = 1, #roster do
+        local quest = QuestBy(roster[i], questID)
+        if quest and quest.level and quest.level > 0 then level = quest.level break end
+      end
+    end
+    local shown = title
+    if level and level > 0 then shown = "[" .. level .. "]  " .. title end
+    local row = nextRow(20)
+    row.span = true
+    row.base = C.quest
+    row.bg:SetVertexColor(C.quest[1], C.quest[2], C.quest[3], 1)
+    local titleColor = DifficultyColor(level) or (haveMine and C.gold or C.goldDim)
+    Font(row.label, 12, titleColor, false)
+    row.label:SetText(shown)
+    local names = {}
+    for i = 1, #roster do
+      local quest = QuestBy(roster[i], questID)
+      if quest then
+        local who = roster[i].short
+        if quest.complete then who = who .. " (ready)" end
+        names[#names + 1] = who
+      end
+    end
+    row.tipTitle = shown
+    row.tipBody = #names > 0 and table.concat(names, ", ") or nil
+    if mineQuest and mineQuest.failed then
+      row.tipBody = row.tipBody and ("Failed\n" .. row.tipBody) or "Failed"
+    end
+    PlaceColumns(row, 0, LABEL_W + cols * COL_W - 8)
+
+    local objectives = ObjectiveRows(questID, roster)
+    for o = 1, #objectives do
+      local info = objectives[o]
+      alt = not alt
+      local objRow = nextRow(18)
+      objRow.span = false
+      objRow.base = alt and C.rowAlt or C.row
+      objRow.bg:SetVertexColor(objRow.base[1], objRow.base[2], objRow.base[3], 1)
+      Font(objRow.label, 12, C.text, false)
+      objRow.label:SetText("  " .. (info.label or "Objective"))
+      local bits = {}
+      for c = 1, #roster do
+        local text, color = Cell(roster[c], questID, info)
+        local cell = objRow.cells[c]
+        cell:SetText(text)
+        cell:SetTextColor(color[1], color[2], color[3], color[4] or 1)
+        bits[#bits + 1] = roster[c].short .. ": " .. text
+      end
+      objRow.tipTitle = info.label or "Objective"
+      objRow.tipBody = table.concat(bits, "\n")
+      PlaceColumns(objRow, #roster)
+    end
+  end
+
+  for i = used + 1, #rows do rows[i]:Hide() end
+  content:SetHeight(math.max(1, y))
+  local body = math.min(420, math.max(36, y))
+  frame:SetHeight(TITLE_H + HEAD_H + body + FOOT_H + 4)
+  footer:SetText(StatusText(roster))
+
+  After(0, function()
+    if not scroll then return end
+    local range = scroll:GetVerticalScrollRange() or 0
+    if scroll:GetVerticalScroll() > range then scroll:SetVerticalScroll(range) end
+    local bar = _G.PartyQuestsScrollScrollBar
+    if bar then
+      pcall(function()
+        if range > 1 then bar:Show() else bar:Hide() end
+      end)
+    end
+  end)
+end
+
+BuildFrame()
+BuildOptions()
+
+local events = CreateFrame("Frame")
+events:RegisterEvent("ADDON_LOADED")
+events:RegisterEvent("PLAYER_LOGIN")
+events:RegisterEvent("PLAYER_ENTERING_WORLD")
+events:RegisterEvent("GROUP_ROSTER_UPDATE")
+events:RegisterEvent("QUEST_LOG_UPDATE")
+events:RegisterEvent("QUEST_ACCEPTED")
+events:RegisterEvent("QUEST_REMOVED")
+events:RegisterEvent("UNIT_QUEST_LOG_CHANGED")
+events:RegisterEvent("CHAT_MSG_ADDON")
+events:RegisterEvent("PLAYER_LEVEL_UP")
+events:SetScript("OnEvent", function(_, event, a, b, c, d)
+  if event == "ADDON_LOADED" then
+    if a == "PartyQuests" then
+      InitDB()
+      ApplyPosition()
+      RegisterPrefix()
+    elseif db and db.hideBlizzard then
+      ApplyBlizzardTracker()
+    end
+  elseif event == "PLAYER_LOGIN" then
+    InitDB()
+    RegisterPrefix()
+    ApplyPosition()
+    lastGroupSize = (GetNumGroupMembers and GetNumGroupMembers()) or 0
+    if db.shown then frame:Show() end
+    ScheduleRefresh()
+    if GroupChannel() then ScheduleHello() end
+    After(1, ApplyBlizzardTracker)
+  elseif event == "PLAYER_ENTERING_WORLD" then
+    ScheduleRefresh()
+    if GroupChannel() then ScheduleHello() end
+    After(1, ApplyBlizzardTracker)
+  elseif event == "GROUP_ROSTER_UPDATE" then
+    OnRoster()
+  elseif event == "PLAYER_LEVEL_UP" then
+    playerLevelOverride = tonumber(a)
+    ScheduleRefresh()
+    After(1, function()
+      playerLevelOverride = nil
+      ScheduleRefresh()
+    end)
+  elseif event == "UNIT_QUEST_LOG_CHANGED" then
+    if a == "player" then OnLogChanged() end
+  elseif event == "CHAT_MSG_ADDON" then
+    OnAddon(a, b, c, d)
+  else
+    OnLogChanged()
+  end
+end)
+
+SLASH_PARTYQUESTS1 = "/partyquests"
+SLASH_PARTYQUESTS2 = "/pq"
+SlashCmdList.PARTYQUESTS = function(msg)
+  InitDB()
+  msg = Trim((msg or ""):lower())
+  if msg == "show" then
+    db.shown = true
+    frame:Show()
+    SyncOptions()
+  elseif msg == "hide" then
+    db.shown = false
+    frame:Hide()
+    SyncOptions()
+  elseif msg == "lock" then
+    db.locked = not db.locked
+    SyncOptions()
+  elseif msg == "reset" then
+    db.point, db.relPoint, db.x, db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
+    ApplyPosition()
+  else
+    OpenOptions()
+  end
+end
