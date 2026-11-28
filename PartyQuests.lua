@@ -1122,11 +1122,16 @@ local function Metrics(cols)
     width = ((frame and frame:GetWidth()) or DEFAULTS.width) - 32
   end
   cols = math.max(1, cols or 1)
-  local colW = COL_W
-  local labelW = width - cols * colW
-  if labelW < 96 then
-    labelW = 96
-    colW = math.max(36, (width - labelW) / cols)
+  local minLabel, minCol = 110, COL_W
+  local spare = width - minLabel - cols * minCol
+  local labelW, colW
+  if spare >= 0 then
+    local labelSpare = spare * 0.35
+    labelW = minLabel + labelSpare
+    colW = minCol + (spare - labelSpare) / cols
+  else
+    labelW = math.max(80, width - cols * minCol)
+    colW = math.max(40, (width - labelW) / cols)
   end
   return labelW, colW, width
 end
