@@ -15,6 +15,8 @@ local HEAD_H = 22
 local FOOT_H = 18
 local LABEL_W = 210
 local COL_W = 64
+local MIN_W, MIN_H = 220, 120
+local MAX_W, MAX_H = 1400, 1000
 local MAX_COLS = 5
 local MAX_QUESTS = 40
 local MAX_OBJECTIVES = 15
@@ -41,6 +43,8 @@ local DEFAULTS = {
   relPoint = "TOPRIGHT",
   x = -24,
   y = -220,
+  width = 314,
+  height = 280,
   locked = false,
   shown = true,
   onlyShared = false,
@@ -62,8 +66,13 @@ local refreshScheduled = false
 local helloScheduled = false
 local lastGroupSize = 0
 local playerLevelOverride
+local progressTick = 0
+local questHot = {}
+local objectiveHot = {}
+local seenObj = {}
+local seenReady = {}
 
-local frame, scroll, content, header, footer, options
+local frame, scroll, content, header, footer, options, grip
 local Refresh, ScheduleRefresh, ScheduleSend
 
 local function After(seconds, fn)
@@ -84,6 +93,8 @@ local function InitDB()
   if type(db.y) ~= "number" then db.y = DEFAULTS.y end
   if type(db.point) ~= "string" then db.point = DEFAULTS.point end
   if type(db.relPoint) ~= "string" then db.relPoint = DEFAULTS.relPoint end
+  if type(db.width) ~= "number" or db.width < MIN_W or db.width > MAX_W then db.width = DEFAULTS.width end
+  if type(db.height) ~= "number" or db.height < MIN_H or db.height > MAX_H then db.height = DEFAULTS.height end
 end
 
 local function Font(fs, size, color, display)
@@ -765,6 +776,91 @@ local function ObjectiveAt(quest, index)
   end
 end
 
+local function Bump(questID, index)
+  progressTick = progressTick + 1
+  questHot[questID] = progressTick
+  if index == nil then return end
+  local bag = objectiveHot[questID]
+  if not bag then
+    bag = {}
+    objectiveHot[questID] = bag
+  end
+  bag[index] = progressTick
+end
+
+-- The first time a quest is seen, its counts are only remembered. A later
+-- increase (a kill, a picked-up item, or a finished objective) floats that
+-- objective, and its quest, above the rest.
+local function NoteProgress()
+  local liveKeys = {}
+  for key, data in pairs(members) do
+    if type(key) == "string" and data and data.quests then
+      liveKeys[key] = true
+      local prev = seenObj[key]
+      local known = prev ~= nil
+      if not prev then
+        prev = {}
+        seenObj[key] = prev
+      end
+      local ready = seenReady[key]
+      if not ready then
+        ready = {}
+        seenReady[key] = ready
+      end
+      local liveQuests = {}
+      for questID, quest in pairs(data.quests) do
+        liveQuests[questID] = true
+        local bag = prev[questID]
+        local seenQuest = bag ~= nil
+        if not bag then
+          bag = {}
+          prev[questID] = bag
+        end
+        local function watch(index, fulfilled, done)
+          local stamp = (fulfilled or 0) * 2 + (done and 1 or 0)
+          local before = bag[index]
+          bag[index] = stamp
+          if known and seenQuest and type(before) == "number" and stamp > before then
+            Bump(questID, index)
+          end
+        end
+        local objectives = quest.objectives
+        if objectives and #objectives > 0 then
+          local liveIdx = {}
+          for i = 1, #objectives do
+            local obj = objectives[i]
+            liveIdx[obj.index] = true
+            watch(obj.index, obj.fulfilled, obj.done)
+          end
+          for index in pairs(bag) do
+            if not liveIdx[index] then bag[index] = nil end
+          end
+        else
+          watch(0, quest.complete and 1 or 0, quest.complete and true or false)
+        end
+        if known and seenQuest and quest.complete and ready[questID] == false then
+          Bump(questID)
+        end
+        ready[questID] = quest.complete and true or false
+      end
+      for questID in pairs(prev) do
+        if not liveQuests[questID] then
+          prev[questID] = nil
+          ready[questID] = nil
+          objectiveHot[questID] = nil
+          questHot[questID] = nil
+        end
+      end
+    end
+  end
+  for key in pairs(seenObj) do
+    if not liveKeys[key] then
+      seenObj[key] = nil
+      seenReady[key] = nil
+    end
+  end
+end
+
 local function DisplayQuests(roster)
   local list, seen = {}, {}
   local function add(questID)
@@ -795,6 +891,13 @@ local function DisplayQuests(roster)
     return a.title < b.title
   end)
   for i = 1, #extras do add(extras[i].id) end
+  local stable = {}
+  for i = 1, #list do stable[list[i]] = i end
+  table.sort(list, function(a, b)
+    local ha, hb = questHot[a] or 0, questHot[b] or 0
+    if ha ~= hb then return ha > hb end
+    return stable[a] < stable[b]
+  end)
   while #list > MAX_QUESTS do table.remove(list) end
   return list
 end
@@ -826,7 +929,13 @@ local function ObjectiveRows(questID, roster)
   end
   local list = {}
   for _, obj in pairs(byIndex) do list[#list + 1] = obj end
-  table.sort(list, function(a, b) return a.index < b.index end)
+  local hot = objectiveHot[questID]
+  table.sort(list, function(a, b)
+    local ha = hot and hot[a.index] or 0
+    local hb = hot and hot[b.index] or 0
+    if ha ~= hb then return ha > hb end
+    return a.index < b.index
+  end)
   if not db.hideFinished then return list end
   local kept = {}
   for i = 1, #list do
@@ -882,19 +991,37 @@ local function ClassColor(person)
   return C.gold
 end
 
-local function PlaceColumns(row, count, spanWidth)
+local function Metrics(cols)
+  local width = 0
+  if scroll then width = scroll:GetWidth() or 0 end
+  if width < 40 then
+    width = ((frame and frame:GetWidth()) or DEFAULTS.width) - 32
+  end
+  cols = math.max(1, cols or 1)
+  local colW = COL_W
+  local labelW = width - cols * colW
+  if labelW < 96 then
+    labelW = 96
+    colW = math.max(36, (width - labelW) / cols)
+  end
+  return labelW, colW, width
+end
+
+local function PlaceColumns(row, count, spanWidth, labelW, colW)
+  labelW = labelW or LABEL_W
+  colW = colW or COL_W
   if row.span then
-    row.label:SetWidth(spanWidth or (LABEL_W + COL_W))
+    row.label:SetWidth(spanWidth or (labelW + colW))
   else
-    row.label:SetWidth(LABEL_W - 10)
+    row.label:SetWidth(math.max(40, labelW - 10))
   end
   for i = 1, MAX_COLS do
     local cell = row.cells[i]
     if i <= count and not row.span then
       cell:Show()
       cell:ClearAllPoints()
-      cell:SetPoint("LEFT", row, "LEFT", LABEL_W + (i - 1) * COL_W, 0)
-      cell:SetWidth(COL_W - 2)
+      cell:SetPoint("LEFT", row, "LEFT", labelW + (i - 1) * colW, 0)
+      cell:SetWidth(math.max(20, colW - 2))
     else
       cell:Hide()
     end
@@ -974,6 +1101,29 @@ local function SavePosition()
   if point and relPoint and type(x) == "number" and type(y) == "number" then
     db.point, db.relPoint, db.x, db.y = point, relPoint, x, y
   end
+end
+
+local function ApplySize()
+  if not frame or not db then return end
+  frame:SetSize(db.width, db.height)
+end
+
+local function SaveSize()
+  if not db or not frame then return end
+  db.width = frame:GetWidth()
+  db.height = frame:GetHeight()
+end
+
+local function ResetPlacement()
+  db.point, db.relPoint, db.x, db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
+  db.width, db.height = DEFAULTS.width, DEFAULTS.height
+  ApplyPosition()
+  ApplySize()
+end
+
+local function SyncGrip()
+  if not grip then return end
+  if db and db.locked then grip:Hide() else grip:Show() end
 end
 
 local function SyncOptions()
@@ -1078,8 +1228,9 @@ local function BuildOptions()
     db.hideFinished = on
     ScheduleRefresh()
   end)
-  options.lockCheck = Check(options, "Lock position", "Keep the window where it is.", -160, function(on)
+  options.lockCheck = Check(options, "Lock position", "Stop moving and resizing the window.", -160, function(on)
     db.locked = on
+    SyncGrip()
   end)
   options.blizzardCheck = Check(options, "Hide the Blizzard tracker", "Hide the default quest tracker so this window is the one on screen.", -192, function(on)
     db.hideBlizzard = on
@@ -1089,8 +1240,7 @@ local function BuildOptions()
   local reset = TextButton(options, "Reset position", 140)
   reset:SetPoint("BOTTOMLEFT", 16, 16)
   reset:SetScript("OnClick", function()
-    db.point, db.relPoint, db.x, db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
-    ApplyPosition()
+    ResetPlacement()
   end)
   local close = TextButton(options, "Close", 90)
   close:SetPoint("BOTTOMRIGHT", -16, 16)
@@ -1100,10 +1250,17 @@ end
 
 local function BuildFrame()
   frame = CreateFrame("Frame", "PartyQuestsFrame", UIParent, "BackdropTemplate")
-  frame:SetSize(LABEL_W + COL_W + 40, 160)
+  frame:SetSize(DEFAULTS.width, DEFAULTS.height)
   frame:SetFrameStrata("MEDIUM")
   frame:SetClampedToScreen(true)
   frame:SetMovable(true)
+  frame:SetResizable(true)
+  if frame.SetResizeBounds then
+    frame:SetResizeBounds(MIN_W, MIN_H, MAX_W, MAX_H)
+  elseif frame.SetMinResize then
+    frame:SetMinResize(MIN_W, MIN_H)
+    if frame.SetMaxResize then frame:SetMaxResize(MAX_W, MAX_H) end
+  end
   frame:EnableMouse(true)
   frame:Hide()
   Paint(frame, C.bg, C.border)
@@ -1134,7 +1291,7 @@ local function BuildFrame()
     if not GameTooltip then return end
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
     GameTooltip:SetText("Party Quests", C.gold[1], C.gold[2], C.gold[3])
-    local line = (db and db.locked) and "Locked. /partyquests to unlock." or "Drag to move. Right-click for options."
+    local line = (db and db.locked) and "Locked. /partyquests to unlock." or "Drag to move. Drag the corner to resize. Right-click for options."
     GameTooltip:AddLine(line, C.text[1], C.text[2], C.text[3], true)
     GameTooltip:Show()
   end)
@@ -1195,12 +1352,48 @@ local function BuildFrame()
 
   footer = frame:CreateFontString(nil, "OVERLAY")
   footer:SetPoint("BOTTOMLEFT", 8, 3)
-  footer:SetPoint("BOTTOMRIGHT", -8, 3)
+  footer:SetPoint("BOTTOMRIGHT", -22, 3)
   footer:SetJustifyH("LEFT")
   footer:SetWordWrap(false)
   Font(footer, 11, C.muted, false)
 
-  frame:SetScript("OnShow", function() ScheduleRefresh() end)
+  grip = CreateFrame("Button", nil, frame)
+  grip:SetSize(18, 18)
+  grip:SetPoint("BOTTOMRIGHT", -2, 2)
+  grip:SetFrameLevel(frame:GetFrameLevel() + 20)
+  for i = 1, 3 do
+    local line = Solid(grip, "OVERLAY", C.gold)
+    line:SetSize(3 + i * 4, 1)
+    line:SetPoint("BOTTOMRIGHT", -2, 2 + (i - 1) * 4)
+  end
+  grip:SetScript("OnMouseDown", function()
+    if not db or db.locked then return end
+    frame:StartSizing("BOTTOMRIGHT")
+  end)
+  grip:SetScript("OnMouseUp", function()
+    frame:StopMovingOrSizing()
+    SaveSize()
+    ScheduleRefresh()
+  end)
+  grip:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOPRIGHT")
+    GameTooltip:SetText("Resize", C.gold[1], C.gold[2], C.gold[3])
+    GameTooltip:AddLine("Drag the corner to change the window size.", C.text[1], C.text[2], C.text[3], true)
+    GameTooltip:Show()
+  end)
+  grip:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+
+  frame:SetScript("OnSizeChanged", function(self, w, h)
+    if not db or not scroll then return end
+    if self.partyQuestsW == w and self.partyQuestsH == h then return end
+    self.partyQuestsW, self.partyQuestsH = w, h
+    ScheduleRefresh()
+  end)
+  frame:SetScript("OnShow", function()
+    SyncGrip()
+    ScheduleRefresh()
+  end)
 end
 
 local TRACKERS = {
@@ -1320,21 +1513,22 @@ function Refresh()
   ApplyBlizzardTracker()
   local roster = Roster()
   Prune(roster)
+  NoteProgress()
   if not frame:IsShown() then return end
 
   local cols = #roster
   if cols < 1 then cols = 1 end
-  frame:SetWidth(LABEL_W + cols * COL_W + 40)
+  local labelW, colW, width = Metrics(cols)
 
-  header.label:SetWidth(LABEL_W - 10)
+  header.label:SetWidth(math.max(40, labelW - 10))
   for i = 1, MAX_COLS do
     local cell = header.cells[i]
     local person = roster[i]
     if person then
       cell:Show()
       cell:ClearAllPoints()
-      cell:SetPoint("LEFT", header, "LEFT", LABEL_W + (i - 1) * COL_W, 1)
-      cell:SetWidth(COL_W - 2)
+      cell:SetPoint("LEFT", header, "LEFT", labelW + (i - 1) * colW, 1)
+      cell:SetWidth(math.max(20, colW - 2))
       Font(cell, 11, ClassColor(person), false)
       cell:SetText(person.short)
     else
@@ -1342,8 +1536,6 @@ function Refresh()
     end
   end
 
-  local width = scroll:GetWidth()
-  if not width or width < 20 then width = LABEL_W + cols * COL_W end
   content:SetWidth(width)
 
   local quests = DisplayQuests(roster)
@@ -1378,7 +1570,7 @@ function Refresh()
     end
     row.label:SetText(empty)
     row.tipTitle, row.tipBody = nil, nil
-    PlaceColumns(row, 0, LABEL_W + cols * COL_W - 8)
+    PlaceColumns(row, 0, width - 8, labelW, colW)
   end
 
   for q = 1, #quests do
@@ -1434,7 +1626,7 @@ function Refresh()
     if mineQuest and mineQuest.failed then
       row.tipBody = row.tipBody and ("Failed\n" .. row.tipBody) or "Failed"
     end
-    PlaceColumns(row, 0, LABEL_W + cols * COL_W - 8)
+    PlaceColumns(row, 0, width - 8, labelW, colW)
 
     local objectives = ObjectiveRows(questID, roster)
     for o = 1, #objectives do
@@ -1456,14 +1648,12 @@ function Refresh()
       end
       objRow.tipTitle = info.label or "Objective"
       objRow.tipBody = table.concat(bits, "\n")
-      PlaceColumns(objRow, #roster)
+      PlaceColumns(objRow, #roster, nil, labelW, colW)
     end
   end
 
   for i = used + 1, #rows do rows[i]:Hide() end
   content:SetHeight(math.max(1, y))
-  local body = math.min(420, math.max(36, y))
-  frame:SetHeight(TITLE_H + HEAD_H + body + FOOT_H + 4)
   footer:SetText(StatusText(roster))
 
   After(0, function()
@@ -1498,6 +1688,7 @@ events:SetScript("OnEvent", function(_, event, a, b, c, d)
     if a == "PartyQuests" then
       InitDB()
       ApplyPosition()
+      ApplySize()
       RegisterPrefix()
     elseif db and db.hideBlizzard then
       ApplyBlizzardTracker()
@@ -1506,6 +1697,7 @@ events:SetScript("OnEvent", function(_, event, a, b, c, d)
     InitDB()
     RegisterPrefix()
     ApplyPosition()
+    ApplySize()
     lastGroupSize = (GetNumGroupMembers and GetNumGroupMembers()) or 0
     if db.shown then frame:Show() end
     ScheduleRefresh()
@@ -1548,10 +1740,10 @@ SlashCmdList.PARTYQUESTS = function(msg)
     SyncOptions()
   elseif msg == "lock" then
     db.locked = not db.locked
+    SyncGrip()
     SyncOptions()
   elseif msg == "reset" then
-    db.point, db.relPoint, db.x, db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
-    ApplyPosition()
+    ResetPlacement()
   else
     OpenOptions()
   end
