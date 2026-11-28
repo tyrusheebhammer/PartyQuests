@@ -50,6 +50,7 @@ local DEFAULTS = {
   onlyShared = false,
   hideFinished = false,
   hideBlizzard = false,
+  untrackedOpen = true,
 }
 
 local db
@@ -71,6 +72,9 @@ local questHot = {}
 local objectiveHot = {}
 local seenObj = {}
 local seenReady = {}
+local sortMode
+local sortRank
+local SyncSortButtons
 
 local frame, scroll, content, header, footer, options, grip
 local Refresh, ScheduleRefresh, ScheduleSend
@@ -861,7 +865,66 @@ local function NoteProgress()
   end
 end
 
-local function DisplayQuests(roster)
+local function IsUntracked(questID)
+  local bag = db and db.untracked
+  return bag and bag[tostring(questID)] and true or false
+end
+
+local function ToggleUntracked(questID)
+  if type(db.untracked) ~= "table" then db.untracked = {} end
+  local key = tostring(questID)
+  if db.untracked[key] then db.untracked[key] = nil else db.untracked[key] = true end
+  ScheduleRefresh()
+end
+
+local function PruneUntracked()
+  if type(db.untracked) ~= "table" then return end
+  local live = {}
+  for _, data in pairs(members) do
+    if data and data.quests then
+      for questID in pairs(data.quests) do live[tostring(questID)] = true end
+    end
+  end
+  for key in pairs(db.untracked) do
+    if not live[tostring(key)] then db.untracked[key] = nil end
+  end
+end
+
+local function QuestPresentation(questID, roster)
+  local mineQuest
+  for i = 1, #roster do
+    if roster[i].unit == "player" then
+      mineQuest = QuestBy(roster[i], questID)
+      break
+    end
+  end
+  local title = (mineQuest and mineQuest.title) or "Quest"
+  local haveMine = mineQuest ~= nil
+  local level = mineQuest and mineQuest.level
+  if not haveMine then
+    for i = 1, #roster do
+      if roster[i].unit ~= "player" then
+        local quest = QuestBy(roster[i], questID)
+        if quest and quest.title and quest.title ~= "" then
+          title = quest.title
+          if not level and quest.level then level = quest.level end
+          break
+        end
+      end
+    end
+  end
+  if type(level) ~= "number" or level <= 0 then
+    level = nil
+    for i = 1, #roster do
+      local quest = QuestBy(roster[i], questID)
+      if quest and quest.level and quest.level > 0 then level = quest.level break end
+    end
+  end
+  if type(level) ~= "number" or level <= 0 then level = nil end
+  return title, level, mineQuest, haveMine
+end
+
+local function CollectQuests(roster)
   local list, seen = {}, {}
   local function add(questID)
     if seen[questID] or not ShouldShow(questID, roster) then return end
@@ -891,15 +954,70 @@ local function DisplayQuests(roster)
     return a.title < b.title
   end)
   for i = 1, #extras do add(extras[i].id) end
+  return list
+end
+
+local function OrderQuests(list, useHot)
   local stable = {}
   for i = 1, #list do stable[list[i]] = i end
   table.sort(list, function(a, b)
-    local ha, hb = questHot[a] or 0, questHot[b] or 0
-    if ha ~= hb then return ha > hb end
+    if useHot then
+      local ha, hb = questHot[a] or 0, questHot[b] or 0
+      if ha ~= hb then return ha > hb end
+    end
+    local ra = sortRank and sortRank[a]
+    local rb = sortRank and sortRank[b]
+    if ra ~= rb then
+      if not ra then return false end
+      if not rb then return true end
+      return ra < rb
+    end
     return stable[a] < stable[b]
   end)
-  while #list > MAX_QUESTS do table.remove(list) end
   return list
+end
+
+local function SplitQuests(roster)
+  local tracked, parked = {}, {}
+  local all = CollectQuests(roster)
+  for i = 1, #all do
+    if IsUntracked(all[i]) then parked[#parked + 1] = all[i]
+    else tracked[#tracked + 1] = all[i] end
+  end
+  OrderQuests(tracked, true)
+  OrderQuests(parked, false)
+  while #tracked > MAX_QUESTS do table.remove(tracked) end
+  return tracked, parked
+end
+
+local function ApplySort(mode)
+  local roster = Roster()
+  local all = CollectQuests(roster)
+  local items = {}
+  for i = 1, #all do
+    local title, level = QuestPresentation(all[i], roster)
+    items[#items + 1] = {
+      id = all[i],
+      title = (title or ""):lower(),
+      level = level or 0,
+      hasLevel = level ~= nil,
+    }
+  end
+  table.sort(items, function(a, b)
+    if mode == "level" then
+      if a.hasLevel ~= b.hasLevel then return a.hasLevel end
+      if a.level ~= b.level then return a.level < b.level end
+    end
+    if a.title ~= b.title then return a.title < b.title end
+    return a.id < b.id
+  end)
+  sortRank = {}
+  for i = 1, #items do sortRank[items[i].id] = i end
+  sortMode = mode
+  questHot = {}
+  objectiveHot = {}
+  if SyncSortButtons then SyncSortButtons() end
+  ScheduleRefresh()
 end
 
 local function ObjectiveRows(questID, roster)
@@ -939,16 +1057,22 @@ local function ObjectiveRows(questID, roster)
   if not db.hideFinished then return list end
   local kept = {}
   for i = 1, #list do
-    local finished, any = true, false
+    local info = list[i]
+    local allDone = #roster > 0
     for p = 1, #roster do
-      local quest = QuestBy(roster[p], questID)
-      local obj = ObjectiveAt(quest, list[i].index)
-      if obj then
-        any = true
-        if not obj.done then finished = false break end
+      local quest, data = QuestBy(roster[p], questID)
+      local done = false
+      if data and data.seen and quest then
+        if info.index == 0 then
+          done = quest.complete and true or false
+        else
+          local obj = ObjectiveAt(quest, info.index)
+          done = obj and obj.done and true or false
+        end
       end
+      if not done then allDone = false break end
     end
-    if not (any and finished) then kept[#kept + 1] = list[i] end
+    if not allDone then kept[#kept + 1] = info end
   end
   if #kept == 0 and #list > 0 then
     kept[1] = { index = -1, label = "Done", kind = "o", summary = true }
@@ -1064,6 +1188,17 @@ local function AcquireRow()
   row:SetScript("OnLeave", function(self)
     if self.base then self.bg:SetVertexColor(self.base[1], self.base[2], self.base[3], self.base[4] or 1) end
     if GameTooltip then GameTooltip:Hide() end
+  end)
+  row:SetScript("OnMouseUp", function(self, button)
+    if button ~= "LeftButton" or not db then return end
+    if self.action == "toggle-untracked" then
+      db.untrackedOpen = not db.untrackedOpen
+      ScheduleRefresh()
+      return
+    end
+    if self.action == "quest" and self.questID and IsShiftKeyDown and IsShiftKeyDown() then
+      ToggleUntracked(self.questID)
+    end
   end)
   row:SetScript("OnMouseWheel", function(_, delta)
     if scroll then
@@ -1224,7 +1359,7 @@ local function BuildOptions()
     db.onlyShared = on
     ScheduleRefresh()
   end)
-  options.finishedCheck = Check(options, "Hide finished objectives", "Collapse an objective once everyone on the quest has finished it.", -128, function(on)
+  options.finishedCheck = Check(options, "Hide finished objectives", "Hide an objective only after every person in this window has finished it.", -128, function(on)
     db.hideFinished = on
     ScheduleRefresh()
   end)
@@ -1267,6 +1402,8 @@ local function BuildFrame()
 
   local title = frame:CreateFontString(nil, "OVERLAY")
   title:SetPoint("TOPLEFT", 12, -7)
+  title:SetJustifyH("LEFT")
+  title:SetWordWrap(false)
   Font(title, 15, C.gold, true)
   title:SetText("Party Quests")
 
@@ -1293,6 +1430,7 @@ local function BuildFrame()
     GameTooltip:SetText("Party Quests", C.gold[1], C.gold[2], C.gold[3])
     local line = (db and db.locked) and "Locked. /partyquests to unlock." or "Drag to move. Drag the corner to resize. Right-click for options."
     GameTooltip:AddLine(line, C.text[1], C.text[2], C.text[3], true)
+    GameTooltip:AddLine("Shift-click a quest to move it to Untracked.", C.muted[1], C.muted[2], C.muted[3], true)
     GameTooltip:Show()
   end)
   drag:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
@@ -1311,6 +1449,60 @@ local function BuildFrame()
   end)
   close:SetScript("OnEnter", function() closeText:SetTextColor(C.text[1], C.text[2], C.text[3], 1) end)
   close:SetScript("OnLeave", function() closeText:SetTextColor(C.gold[1], C.gold[2], C.gold[3], 1) end)
+
+  local function SortButton(text, mode, tip)
+    local button = CreateFrame("Button", nil, frame)
+    button:SetSize(44, 16)
+    button.mode = mode
+    local label = button:CreateFontString(nil, "OVERLAY")
+    label:SetPoint("CENTER", 0, 0)
+    Font(label, 11, C.muted, false)
+    label:SetText(text)
+    button.label = label
+    button:SetScript("OnClick", function()
+      if sortMode == mode then
+        sortMode = nil
+        sortRank = nil
+        if SyncSortButtons then SyncSortButtons() end
+        ScheduleRefresh()
+      else
+        ApplySort(mode)
+      end
+    end)
+    button:SetScript("OnEnter", function(self)
+      Font(self.label, 11, C.gold, false)
+      if not GameTooltip then return end
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:SetText(text, C.gold[1], C.gold[2], C.gold[3])
+      GameTooltip:AddLine(tip, C.text[1], C.text[2], C.text[3], true)
+      GameTooltip:Show()
+    end)
+    button:SetScript("OnLeave", function(self)
+      if SyncSortButtons then SyncSortButtons() end
+      if GameTooltip then GameTooltip:Hide() end
+    end)
+    return button
+  end
+
+  local nameButton = SortButton("Name", "name", "Reorder the quests on screen by name. This is not saved. Click again to put them back. A later objective update can still move a quest up.")
+  nameButton:SetPoint("TOPRIGHT", close, "TOPLEFT", -4, -2)
+  local levelButton = SortButton("Level", "level", "Reorder the quests on screen by level, low to high. This is not saved. Click again to put them back. A later objective update can still move a quest up.")
+  levelButton:SetPoint("TOPRIGHT", nameButton, "TOPLEFT", -2, 0)
+  local function PlaceTitle()
+    local left = levelButton:GetLeft()
+    local frameLeft = frame:GetLeft()
+    if left and frameLeft then
+      title:SetWidth(math.max(24, left - frameLeft - 16))
+    end
+  end
+  levelButton:HookScript("OnShow", PlaceTitle)
+  SyncSortButtons = function()
+    local function paint(button)
+      Font(button.label, 11, sortMode == button.mode and C.gold or C.muted, false)
+    end
+    paint(levelButton)
+    paint(nameButton)
+  end
 
   scroll = CreateFrame("ScrollFrame", "PartyQuestsScroll", frame, "UIPanelScrollFrameTemplate")
   scroll:SetPoint("TOPLEFT", 6, -(TITLE_H + HEAD_H))
@@ -1386,12 +1578,14 @@ local function BuildFrame()
 
   frame:SetScript("OnSizeChanged", function(self, w, h)
     if not db or not scroll then return end
+    PlaceTitle()
     if self.partyQuestsW == w and self.partyQuestsH == h then return end
     self.partyQuestsW, self.partyQuestsH = w, h
     ScheduleRefresh()
   end)
   frame:SetScript("OnShow", function()
     SyncGrip()
+    PlaceTitle()
     ScheduleRefresh()
   end)
 end
@@ -1513,6 +1707,7 @@ function Refresh()
   ApplyBlizzardTracker()
   local roster = Roster()
   Prune(roster)
+  PruneUntracked()
   NoteProgress()
   if not frame:IsShown() then return end
 
@@ -1538,7 +1733,6 @@ function Refresh()
 
   content:SetWidth(width)
 
-  local quests = DisplayQuests(roster)
   local y, used, alt = 0, 0, false
   local function nextRow(height)
     used = used + 1
@@ -1551,61 +1745,20 @@ function Refresh()
     row:ClearAllPoints()
     row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -y)
     row:SetPoint("RIGHT", content, "RIGHT", 0, 0)
+    row.action = nil
+    row.questID = nil
     row:SetHeight(height)
     y = y + height
     return row
   end
 
-  if #quests == 0 then
-    local row = nextRow(28)
-    row.span = true
-    row.base = C.bg
-    row.bg:SetVertexColor(C.bg[1], C.bg[2], C.bg[3], 1)
-    Font(row.label, 12, C.muted, false)
-    local empty = "No quests in your log."
-    if #roster >= 2 and AnyPeerSeen(roster) and db.onlyShared then
-      empty = "No quests in common with the party."
-    elseif #roster >= 2 and AnyPeerSeen(roster) then
-      empty = "No quests in the party."
-    end
-    row.label:SetText(empty)
-    row.tipTitle, row.tipBody = nil, nil
-    PlaceColumns(row, 0, width - 8, labelW, colW)
-  end
-
-  for q = 1, #quests do
-    local questID = quests[q]
-    local mineQuest
-    for i = 1, #roster do
-      if roster[i].unit == "player" then
-        mineQuest = QuestBy(roster[i], questID)
-        break
-      end
-    end
-    local title = (mineQuest and mineQuest.title) or "Quest"
-    local haveMine = mineQuest ~= nil
-    local level = mineQuest and mineQuest.level
-    if not haveMine then
-      for i = 1, #roster do
-        if roster[i].unit ~= "player" then
-          local quest = QuestBy(roster[i], questID)
-          if quest and quest.title and quest.title ~= "" then
-            title = quest.title
-            if not level and quest.level then level = quest.level end
-            break
-          end
-        end
-      end
-    end
-    if not level then
-      for i = 1, #roster do
-        local quest = QuestBy(roster[i], questID)
-        if quest and quest.level and quest.level > 0 then level = quest.level break end
-      end
-    end
+  local function paintQuest(questID)
+    local title, level, mineQuest, haveMine = QuestPresentation(questID, roster)
     local shown = title
     if level and level > 0 then shown = "[" .. level .. "]  " .. title end
     local row = nextRow(20)
+    row.action = "quest"
+    row.questID = questID
     row.span = true
     row.base = C.quest
     row.bg:SetVertexColor(C.quest[1], C.quest[2], C.quest[3], 1)
@@ -1621,10 +1774,11 @@ function Refresh()
         names[#names + 1] = who
       end
     end
+    local hint = IsUntracked(questID) and "Shift-click to track again." or "Shift-click to move this quest to Untracked."
     row.tipTitle = shown
-    row.tipBody = #names > 0 and table.concat(names, ", ") or nil
+    row.tipBody = #names > 0 and (table.concat(names, ", ") .. "\n" .. hint) or hint
     if mineQuest and mineQuest.failed then
-      row.tipBody = row.tipBody and ("Failed\n" .. row.tipBody) or "Failed"
+      row.tipBody = "Failed\n" .. row.tipBody
     end
     PlaceColumns(row, 0, width - 8, labelW, colW)
 
@@ -1649,6 +1803,43 @@ function Refresh()
       objRow.tipTitle = info.label or "Objective"
       objRow.tipBody = table.concat(bits, "\n")
       PlaceColumns(objRow, #roster, nil, labelW, colW)
+    end
+  end
+
+  local tracked, parked = SplitQuests(roster)
+  if #tracked == 0 and #parked == 0 then
+    local row = nextRow(28)
+    row.span = true
+    row.base = C.bg
+    row.bg:SetVertexColor(C.bg[1], C.bg[2], C.bg[3], 1)
+    Font(row.label, 12, C.muted, false)
+    local empty = "No quests in your log."
+    if #roster >= 2 and AnyPeerSeen(roster) and db.onlyShared then
+      empty = "No quests in common with the party."
+    elseif #roster >= 2 and AnyPeerSeen(roster) then
+      empty = "No quests in the party."
+    end
+    row.label:SetText(empty)
+    row.tipTitle, row.tipBody = nil, nil
+    PlaceColumns(row, 0, width - 8, labelW, colW)
+  end
+
+  for q = 1, #tracked do paintQuest(tracked[q]) end
+
+  if #parked > 0 then
+    local row = nextRow(20)
+    row.action = "toggle-untracked"
+    row.span = true
+    row.base = C.panel
+    row.bg:SetVertexColor(C.panel[1], C.panel[2], C.panel[3], 1)
+    Font(row.label, 12, C.gold, false)
+    local mark = db.untrackedOpen and "-" or "+"
+    row.label:SetText(mark .. "  Untracked (" .. #parked .. ")")
+    row.tipTitle = "Untracked"
+    row.tipBody = db.untrackedOpen and "Click to collapse." or "Click to expand."
+    PlaceColumns(row, 0, width - 8, labelW, colW)
+    if db.untrackedOpen then
+      for q = 1, #parked do paintQuest(parked[q]) end
     end
   end
 
