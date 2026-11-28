@@ -1862,7 +1862,7 @@ function Refresh()
       end
       Font(col.name, 11, ClassColor(person), false)
       col.name:SetText(person.short)
-      Font(col.level, 11, C.muted, false)
+      Font(col.level, 11, DifficultyColor(level) or C.muted, false)
       col.level:SetText(level and tostring(level) or "")
       local barW = math.max(4, colW - 36)
       col.track:SetWidth(barW)
