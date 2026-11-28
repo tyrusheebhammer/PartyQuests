@@ -11,7 +11,7 @@ local BODY = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
 local DISPLAY = "Fonts\\MORPHEUS.TTF"
 
 local TITLE_H = 28
-local HEAD_H = 22
+local HEAD_H = 36
 local FOOT_H = 18
 local LABEL_W = 210
 local COL_W = 64
@@ -36,6 +36,8 @@ local C = {
   dim = { 0.478, 0.435, 0.361, 1 },
   good = { 0.435, 0.827, 0.478, 1 },
   bad = { 0.770, 0.300, 0.220, 1 },
+  xp = { 0.36, 0.58, 0.86, 1 },
+  xpBg = { 0.16, 0.14, 0.12, 1 },
 }
 
 local DEFAULTS = {
@@ -512,6 +514,65 @@ local function QuestWire(id, quest)
   return table.concat(EncodeQuest(id, quest), "\n")
 end
 
+local function UnitNumber(fn, unit)
+  if type(fn) ~= "function" then return nil end
+  local ok, value = pcall(fn, unit)
+  if ok and type(value) == "number" then return value end
+end
+
+local function PlayerProgress()
+  local level = playerLevelOverride
+  if type(level) ~= "number" or level <= 0 then
+    level = UnitNumber(UnitLevel, "player")
+  end
+  if type(level) ~= "number" or level < 1 then level = nil end
+  local xp = UnitNumber(UnitXP, "player")
+  local xpMax = UnitNumber(UnitXPMax, "player")
+  local cap
+  if type(GetMaxPlayerLevel) == "function" then
+    local ok, value = pcall(GetMaxPlayerLevel)
+    if ok and type(value) == "number" and value > 0 then cap = value end
+  end
+  if not cap and type(MAX_PLAYER_LEVEL) == "number" and MAX_PLAYER_LEVEL > 0 then cap = MAX_PLAYER_LEVEL end
+  local maxed = level and cap and level >= cap
+  local pct
+  if maxed then
+    pct = 1
+  elseif xp and xpMax and xpMax > 0 then
+    pct = math.max(0, math.min(1, xp / xpMax))
+  end
+  return level, pct, maxed and true or false, xp, xpMax
+end
+
+local function XPMessage()
+  local level, _, maxed, xp, xpMax = PlayerProgress()
+  return table.concat({
+    "X",
+    tostring(level or 0),
+    tostring(math.floor(xp or 0)),
+    tostring(math.floor(xpMax or 0)),
+    maxed and "1" or "0",
+  }, US)
+end
+
+local lastXPWire
+local function SendXP()
+  local text = XPMessage()
+  if text == lastXPWire or not GroupChannel() then return end
+  if pumping then
+    queue[#queue + 1] = text
+    lastXPWire = text
+    return
+  end
+  local ok = SendRaw(text)
+  if ok then lastXPWire = text end
+end
+
+local function WithXP(messages)
+  if messages and messages[1] then table.insert(messages, 1, XPMessage()) end
+  return messages
+end
+
 local function EncodeSnapshot(mine)
   local messages = { "B" }
   if mine then
@@ -525,7 +586,7 @@ local function EncodeSnapshot(mine)
     end
   end
   messages[#messages + 1] = "D"
-  return messages
+  return WithXP(messages)
 end
 
 local function EncodeDelta(mine)
@@ -551,7 +612,7 @@ local function EncodeDelta(mine)
     messages[#messages + 1] = "R" .. US .. tostring(gone[i])
     sentQuest[gone[i]] = nil
   end
-  return messages
+  return WithXP(messages)
 end
 
 local function SplitFields(text)
@@ -621,9 +682,26 @@ local function OnAddon(prefix, text, channel, sender)
   if not grouped and not SenderInGroup(sender) then return end
   if text == "H" then
     ScheduleSend(true)
+    SendXP()
     return
   end
   local member = EnsureMember(sender)
+  if text:sub(1, 1) == "X" then
+    local xpParts = SplitFields(text)
+    if xpParts[1] == "X" then
+      local level = tonumber(xpParts[2])
+      local xp = tonumber(xpParts[3])
+      local xpMax = tonumber(xpParts[4])
+      if level and level > 0 and level <= 255 then member.xpLevel = math.floor(level) end
+      if xp and xpMax and xp >= 0 and xpMax >= 0 then
+        member.xp = math.floor(xp)
+        member.xpMax = math.floor(xpMax)
+      end
+      member.xpMaxed = xpParts[5] == "1"
+      ScheduleRefresh()
+    end
+    return
+  end
   if text == "B" then
     member.staging = {}
     return
@@ -1534,13 +1612,44 @@ local function BuildFrame()
   header.label:SetJustifyH("LEFT")
   Font(header.label, 11, C.muted, false)
   header.label:SetText("Quest")
-  header.cells = {}
+  header.cols = {}
   for i = 1, MAX_COLS do
-    local cell = header:CreateFontString(nil, "OVERLAY")
-    cell:SetJustifyH("CENTER")
-    cell:SetWordWrap(false)
-    Font(cell, 11, C.gold, false)
-    header.cells[i] = cell
+    local col = CreateFrame("Frame", nil, header)
+    col:SetHeight(HEAD_H)
+    col.name = col:CreateFontString(nil, "OVERLAY")
+    col.name:SetPoint("TOPLEFT", 1, -1)
+    col.name:SetJustifyH("LEFT")
+    col.name:SetWordWrap(false)
+    Font(col.name, 11, C.gold, false)
+    col.level = col:CreateFontString(nil, "OVERLAY")
+    col.level:SetPoint("TOPRIGHT", -1, -1)
+    col.level:SetWidth(24)
+    col.level:SetJustifyH("RIGHT")
+    col.level:SetWordWrap(false)
+    Font(col.level, 11, C.muted, false)
+    col.name:SetPoint("RIGHT", col.level, "LEFT", -3, 0)
+    col.pct = col:CreateFontString(nil, "OVERLAY")
+    col.pct:SetPoint("BOTTOMRIGHT", -1, 2)
+    col.pct:SetJustifyH("RIGHT")
+    col.pct:SetWordWrap(false)
+    Font(col.pct, 9, C.text, false)
+    col.pct:SetWidth(30)
+    col.track = Solid(col, "BACKGROUND", C.xpBg)
+    col.track:SetPoint("BOTTOMLEFT", 1, 3)
+    col.track:SetSize(4, 5)
+    col.fill = Solid(col, "ARTWORK", C.xp)
+    col.fill:SetPoint("TOPLEFT", col.track, "TOPLEFT", 0, 0)
+    col.fill:SetPoint("BOTTOMLEFT", col.track, "BOTTOMLEFT", 0, 0)
+    col:EnableMouse(true)
+    col:SetScript("OnEnter", function(self)
+      if not self.tip or not GameTooltip then return end
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:SetText(self.tipTitle or "", C.gold[1], C.gold[2], C.gold[3])
+      GameTooltip:AddLine(self.tip, C.text[1], C.text[2], C.text[3], true)
+      GameTooltip:Show()
+    end)
+    col:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+    header.cols[i] = col
   end
   local rule = Solid(header, "ARTWORK", C.border)
   rule:SetPoint("BOTTOMLEFT", 0, 0)
@@ -1722,17 +1831,65 @@ function Refresh()
 
   header.label:SetWidth(math.max(40, labelW - 10))
   for i = 1, MAX_COLS do
-    local cell = header.cells[i]
+    local col = header.cols[i]
     local person = roster[i]
     if person then
-      cell:Show()
-      cell:ClearAllPoints()
-      cell:SetPoint("LEFT", header, "LEFT", labelW + (i - 1) * colW, 1)
-      cell:SetWidth(math.max(20, colW - 2))
-      Font(cell, 11, ClassColor(person), false)
-      cell:SetText(person.short)
+      col:Show()
+      col:ClearAllPoints()
+      col:SetPoint("TOPLEFT", header, "TOPLEFT", labelW + (i - 1) * colW, 0)
+      col:SetWidth(math.max(20, colW - 2))
+      local level, pct, maxed, xp, xpMax = nil, nil, false, nil, nil
+      if person.unit == "player" then
+        level, pct, maxed, xp, xpMax = PlayerProgress()
+      else
+        local data = FindMember(person)
+        local unitLevel = UnitNumber(UnitLevel, person.unit)
+        if unitLevel and unitLevel > 0 then level = unitLevel end
+        if data and type(data.xpLevel) == "number" and data.xpLevel > 0 then level = data.xpLevel end
+        if data and data.xpMaxed then maxed = true pct = 1 end
+        if not maxed and data and type(data.xp) == "number" and type(data.xpMax) == "number" and data.xpMax > 0 then
+          pct = math.max(0, math.min(1, data.xp / data.xpMax))
+          xp, xpMax = data.xp, data.xpMax
+        end
+        local cap
+        if type(GetMaxPlayerLevel) == "function" then
+          local ok, value = pcall(GetMaxPlayerLevel)
+          if ok and type(value) == "number" then cap = value end
+        end
+        if level and cap and level >= cap then maxed, pct = true, 1 end
+      end
+      Font(col.name, 11, ClassColor(person), false)
+      col.name:SetText(person.short)
+      Font(col.level, 11, C.muted, false)
+      col.level:SetText(level and tostring(level) or "")
+      local barW = math.max(4, colW - 36)
+      col.track:SetWidth(barW)
+      local known = maxed or pct ~= nil
+      if known then
+        local fillW = barW * (maxed and 1 or pct)
+        if fillW < 1 then
+          col.fill:Hide()
+        else
+          col.fill:Show()
+          col.fill:SetWidth(fillW)
+        end
+        Font(col.pct, 9, C.text, false)
+        col.pct:SetText(maxed and "Max" or (math.floor(pct * 100 + 0.5) .. "%"))
+      else
+        col.fill:Hide()
+        Font(col.pct, 9, C.dim, false)
+        col.pct:SetText("")
+      end
+      col.tipTitle = person.short .. (level and ("  " .. level) or "")
+      if maxed then
+        col.tip = "Max level"
+      elseif xp and xpMax and xpMax > 0 then
+        col.tip = xp .. " / " .. xpMax .. " XP"
+      else
+        col.tip = "Experience shows once their addon reports it."
+      end
     else
-      cell:Hide()
+      col:Hide()
     end
   end
 
@@ -1879,6 +2036,7 @@ events:RegisterEvent("QUEST_REMOVED")
 events:RegisterEvent("UNIT_QUEST_LOG_CHANGED")
 events:RegisterEvent("CHAT_MSG_ADDON")
 events:RegisterEvent("PLAYER_LEVEL_UP")
+events:RegisterEvent("PLAYER_XP_UPDATE")
 events:SetScript("OnEvent", function(_, event, a, b, c, d)
   if event == "ADDON_LOADED" then
     if a == "PartyQuests" then
@@ -1907,11 +2065,18 @@ events:SetScript("OnEvent", function(_, event, a, b, c, d)
     OnRoster()
   elseif event == "PLAYER_LEVEL_UP" then
     playerLevelOverride = tonumber(a)
+    lastXPWire = nil
     ScheduleRefresh()
+    SendXP()
     After(1, function()
       playerLevelOverride = nil
+      lastXPWire = nil
       ScheduleRefresh()
+      SendXP()
     end)
+  elseif event == "PLAYER_XP_UPDATE" then
+    ScheduleRefresh()
+    SendXP()
   elseif event == "UNIT_QUEST_LOG_CHANGED" then
     if a == "player" then OnLogChanged() end
   elseif event == "CHAT_MSG_ADDON" then
