@@ -1322,6 +1322,33 @@ local function EnsurePlay(row)
   return button
 end
 
+local function OpenQuest(questID)
+  if type(questID) ~= "number" then return end
+  if C_QuestLog and C_QuestLog.IsOnQuest then
+    local ok, on = pcall(C_QuestLog.IsOnQuest, questID)
+    if not ok or not on then return end
+  end
+  if InCombatLockdown and InCombatLockdown() then return end
+  if QuestMapFrame_OpenToQuestDetails then
+    pcall(QuestMapFrame_OpenToQuestDetails, questID)
+    return
+  end
+  local index
+  if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+    local ok, value = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+    if ok and type(value) == "number" then index = value end
+  end
+  if index and QuestLog_OpenToQuest then
+    pcall(QuestLog_OpenToQuest, index, true)
+    return
+  end
+  if index and QuestLogFrame and ShowUIPanel then
+    if SelectQuestLogEntry then pcall(SelectQuestLogEntry, index) end
+    pcall(ShowUIPanel, QuestLogFrame)
+    if QuestLog_SetSelection then pcall(QuestLog_SetSelection, index) end
+  end
+end
+
 local function DressPlay(button)
   if button.dressed or not SpokenStories() then return button.dressed end
   local ok = pcall(Spoken.DressBoxButton, Spoken, button)
@@ -1398,8 +1425,12 @@ local function AcquireRow()
       ScheduleRefresh()
       return
     end
-    if self.action == "quest" and self.questID and IsShiftKeyDown and IsShiftKeyDown() then
-      ToggleUntracked(self.questID)
+    if self.action == "quest" and self.questID then
+      if IsShiftKeyDown and IsShiftKeyDown() then
+        ToggleUntracked(self.questID)
+      else
+        OpenQuest(self.questID)
+      end
     end
   end)
   row:SetScript("OnMouseWheel", function(_, delta)
@@ -2087,6 +2118,7 @@ function Refresh()
       end
     end
     local hint = IsUntracked(questID) and "Shift-click to track again." or "Shift-click to move this quest to Untracked."
+    if haveMine then hint = "Click to open in the quest log.\n" .. hint end
     row.tipTitle = levelText ~= "" and (levelText .. "  " .. title) or title
     row.tipBody = #names > 0 and (table.concat(names, ", ") .. "\n" .. hint) or hint
     if mineQuest and mineQuest.failed then
