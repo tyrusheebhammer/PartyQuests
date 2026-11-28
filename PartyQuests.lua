@@ -57,6 +57,7 @@ local DEFAULTS = {
   hideFinished = false,
   hideBlizzard = false,
   untrackedOpen = true,
+  opacity = 100,
 }
 
 local db
@@ -105,6 +106,7 @@ local function InitDB()
   if type(db.relPoint) ~= "string" then db.relPoint = DEFAULTS.relPoint end
   if type(db.width) ~= "number" or db.width < MIN_W or db.width > MAX_W then db.width = DEFAULTS.width end
   if type(db.height) ~= "number" or db.height < MIN_H or db.height > MAX_H then db.height = DEFAULTS.height end
+  if type(db.opacity) ~= "number" or db.opacity < 20 or db.opacity > 100 then db.opacity = DEFAULTS.opacity end
 end
 
 local function Font(fs, size, color, display)
@@ -127,6 +129,25 @@ local function Paint(target, color, border)
   target:SetBackdropColor(c[1], c[2], c[3], c[4] or 1)
   local b = border or C.border
   target:SetBackdropBorderColor(b[1], b[2], b[3], b[4] or 1)
+end
+
+local function Opacity()
+  local n = db and db.opacity
+  if type(n) ~= "number" then n = DEFAULTS.opacity end
+  if n < 20 then n = 20 end
+  if n > 100 then n = 100 end
+  return n / 100
+end
+
+local function Tint(tex, color)
+  if not tex or not color then return end
+  tex:SetVertexColor(color[1], color[2], color[3], (color[4] or 1) * Opacity())
+end
+
+local function ApplyOpacity()
+  if not frame or not frame.SetBackdropColor then return end
+  frame:SetBackdropColor(C.bg[1], C.bg[2], C.bg[3], (C.bg[4] or 1) * Opacity())
+  frame:SetBackdropBorderColor(C.border[1], C.border[2], C.border[3], (C.border[4] or 1) * Opacity())
 end
 
 local function Solid(parent, layer, color)
@@ -1403,7 +1424,7 @@ local function AcquireRow()
   end
   row:EnableMouse(true)
   row:SetScript("OnEnter", function(self)
-    if self.base then self.bg:SetVertexColor(C.rowHi[1], C.rowHi[2], C.rowHi[3], 1) end
+    if self.base then Tint(self.bg, C.rowHi) end
     if not self.tipTitle or not GameTooltip then return end
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:SetText(self.tipTitle, C.gold[1], C.gold[2], C.gold[3])
@@ -1415,7 +1436,7 @@ local function AcquireRow()
     GameTooltip:Show()
   end)
   row:SetScript("OnLeave", function(self)
-    if self.base then self.bg:SetVertexColor(self.base[1], self.base[2], self.base[3], self.base[4] or 1) end
+    if self.base then Tint(self.bg, self.base) end
     if GameTooltip then GameTooltip:Hide() end
   end)
   row:SetScript("OnMouseUp", function(self, button)
@@ -1501,6 +1522,12 @@ local function SyncOptions()
   options.finishedCheck:SetChecked(db.hideFinished and true or false)
   options.lockCheck:SetChecked(db.locked and true or false)
   options.blizzardCheck:SetChecked(db.hideBlizzard and true or false)
+  if options.opacity then
+    options.opacity.setting = true
+    options.opacity:SetValue(db.opacity)
+    options.opacity.setting = nil
+    if options.opacity.valueText then options.opacity.valueText:SetText(db.opacity .. "%") end
+  end
   if options.voice then options.voice:SetText(VoiceReport()) end
 end
 
@@ -1558,7 +1585,7 @@ end
 
 local function BuildOptions()
   options = CreateFrame("Frame", "PartyQuestsOptions", UIParent, "BackdropTemplate")
-  options:SetSize(360, 430)
+  options:SetSize(360, 470)
   options:SetPoint("CENTER")
   options:SetFrameStrata("DIALOG")
   options:EnableMouse(true)
@@ -1606,12 +1633,50 @@ local function BuildOptions()
     if on then ApplyBlizzardTracker() else RestoreBlizzardTracker() end
   end)
 
+  local opacityLabel = options:CreateFontString(nil, "OVERLAY")
+  opacityLabel:SetPoint("TOPLEFT", 16, -224)
+  Font(opacityLabel, 13, C.text, false)
+  opacityLabel:SetText("Opacity")
+  local opacityValue = options:CreateFontString(nil, "OVERLAY")
+  opacityValue:SetPoint("TOPRIGHT", -16, -224)
+  Font(opacityValue, 13, C.gold, false)
+  opacityValue:SetText("100%")
+  local opacity = CreateFrame("Slider", nil, options, "BackdropTemplate")
+  opacity:SetPoint("TOPLEFT", 16, -246)
+  opacity:SetSize(328, 14)
+  opacity:SetOrientation("HORIZONTAL")
+  opacity:SetMinMaxValues(20, 100)
+  opacity:SetValueStep(1)
+  if opacity.SetObeyStepOnDrag then opacity:SetObeyStepOnDrag(true) end
+  opacity:SetValue(100)
+  local track = opacity:CreateTexture(nil, "BACKGROUND")
+  track:SetTexture(WHITE)
+  track:SetVertexColor(C.row[1], C.row[2], C.row[3], 1)
+  track:SetPoint("LEFT")
+  track:SetPoint("RIGHT")
+  track:SetHeight(4)
+  local thumb = opacity:CreateTexture(nil, "ARTWORK")
+  thumb:SetTexture(WHITE)
+  thumb:SetSize(12, 14)
+  thumb:SetVertexColor(C.gold[1], C.gold[2], C.gold[3], 1)
+  opacity:SetThumbTexture(thumb)
+  opacity.valueText = opacityValue
+  opacity:SetScript("OnValueChanged", function(self, value)
+    local percent = math.floor(value + 0.5)
+    if self.valueText then self.valueText:SetText(percent .. "%") end
+    if self.setting or not db then return end
+    db.opacity = percent
+    ApplyOpacity()
+    ScheduleRefresh()
+  end)
+  options.opacity = opacity
+
   local voiceTitle = options:CreateFontString(nil, "OVERLAY")
-  voiceTitle:SetPoint("TOPLEFT", 16, -228)
+  voiceTitle:SetPoint("TOPLEFT", 16, -272)
   Font(voiceTitle, 13, C.gold, false)
   voiceTitle:SetText("Play button")
   options.voice = options:CreateFontString(nil, "OVERLAY")
-  options.voice:SetPoint("TOPLEFT", 16, -248)
+  options.voice:SetPoint("TOPLEFT", 16, -292)
   options.voice:SetPoint("RIGHT", -16, 0)
   options.voice:SetJustifyH("LEFT")
   options.voice:SetWordWrap(true)
@@ -1986,6 +2051,7 @@ function Refresh()
   PruneUntracked()
   NoteProgress()
   if not frame:IsShown() then return end
+  ApplyOpacity()
 
   local cols = #roster
   if cols < 1 then cols = 1 end
@@ -2095,7 +2161,7 @@ function Refresh()
     row.questID = questID
     row.span = true
     row.base = C.quest
-    row.bg:SetVertexColor(C.quest[1], C.quest[2], C.quest[3], 1)
+    Tint(row.bg, C.quest)
     local titleColor = DifficultyColor(level) or (haveMine and C.gold or C.goldDim)
     local levelText = (level and level > 0) and tostring(level) or ""
     row.level:Show()
@@ -2146,7 +2212,7 @@ function Refresh()
       local objRow = nextRow(18)
       objRow.span = false
       objRow.base = alt and C.rowAlt or C.row
-      objRow.bg:SetVertexColor(objRow.base[1], objRow.base[2], objRow.base[3], 1)
+      Tint(objRow.bg, objRow.base)
       objRow.label:ClearAllPoints()
       objRow.label:SetPoint("LEFT", objRow, "LEFT", OBJ_X, 0)
       Font(objRow.label, 12, C.text, false)
@@ -2173,7 +2239,7 @@ function Refresh()
     local row = nextRow(28)
     row.span = true
     row.base = C.bg
-    row.bg:SetVertexColor(C.bg[1], C.bg[2], C.bg[3], 1)
+    Tint(row.bg, C.bg)
     Font(row.label, 12, C.muted, false)
     local empty = "No quests in your log."
     if #roster >= 2 and AnyPeerSeen(roster) and db.onlyShared then
@@ -2193,7 +2259,7 @@ function Refresh()
     row.action = "toggle-untracked"
     row.span = true
     row.base = C.panel
-    row.bg:SetVertexColor(C.panel[1], C.panel[2], C.panel[3], 1)
+    Tint(row.bg, C.panel)
     Font(row.label, 12, C.gold, false)
     local mark = db.untrackedOpen and "-" or "+"
     row.label:SetText(mark .. "  Untracked (" .. #parked .. ")")
