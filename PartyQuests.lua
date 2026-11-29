@@ -63,6 +63,7 @@ local DEFAULTS = {
   onlyShared = false,
   hideFinished = false,
   hideBlizzard = false,
+  groupByZone = false,
   untrackedOpen = true,
   opacity = 100,
 }
@@ -2457,6 +2458,7 @@ local function SyncOptions()
   options.finishedCheck:SetChecked(db.hideFinished and true or false)
   options.lockCheck:SetChecked(db.locked and true or false)
   options.blizzardCheck:SetChecked(db.hideBlizzard and true or false)
+  options.zoneCheck:SetChecked(db.groupByZone and true or false)
   if options.opacity then
     options.opacity.setting = true
     options.opacity:SetValue(db.opacity)
@@ -2520,7 +2522,7 @@ end
 
 local function BuildOptions()
   options = CreateFrame("Frame", "PartyQuestsOptions", UIParent, "BackdropTemplate")
-  options:SetSize(360, 470)
+  options:SetSize(360, 502)
   options:SetPoint("CENTER")
   options:SetFrameStrata("DIALOG")
   options:EnableMouse(true)
@@ -2567,17 +2569,21 @@ local function BuildOptions()
     db.hideBlizzard = on
     if on then ApplyBlizzardTracker() else RestoreBlizzardTracker() end
   end)
+  options.zoneCheck = Check(options, "Group quests by zone", "Use the quest log's zone headers. Sorting and recent progress stay inside each zone.", -224, function(on)
+    db.groupByZone = on
+    ScheduleRefresh()
+  end)
 
   local opacityLabel = options:CreateFontString(nil, "OVERLAY")
-  opacityLabel:SetPoint("TOPLEFT", 16, -224)
+  opacityLabel:SetPoint("TOPLEFT", 16, -256)
   Font(opacityLabel, 13, C.text, false)
   opacityLabel:SetText("Opacity")
   local opacityValue = options:CreateFontString(nil, "OVERLAY")
-  opacityValue:SetPoint("TOPRIGHT", -16, -224)
+  opacityValue:SetPoint("TOPRIGHT", -16, -256)
   Font(opacityValue, 13, C.gold, false)
   opacityValue:SetText("100%")
   local opacity = CreateFrame("Slider", nil, options, "BackdropTemplate")
-  opacity:SetPoint("TOPLEFT", 16, -246)
+  opacity:SetPoint("TOPLEFT", 16, -278)
   opacity:SetSize(328, 14)
   opacity:SetOrientation("HORIZONTAL")
   opacity:SetMinMaxValues(20, 100)
@@ -2607,11 +2613,11 @@ local function BuildOptions()
   options.opacity = opacity
 
   local voiceTitle = options:CreateFontString(nil, "OVERLAY")
-  voiceTitle:SetPoint("TOPLEFT", 16, -272)
+  voiceTitle:SetPoint("TOPLEFT", 16, -304)
   Font(voiceTitle, 13, C.gold, false)
   voiceTitle:SetText("Play button")
   options.voice = options:CreateFontString(nil, "OVERLAY")
-  options.voice:SetPoint("TOPLEFT", 16, -292)
+  options.voice:SetPoint("TOPLEFT", 16, -324)
   options.voice:SetPoint("RIGHT", -16, 0)
   options.voice:SetJustifyH("LEFT")
   options.voice:SetWordWrap(true)
@@ -3284,6 +3290,94 @@ function Refresh()
     end
   end
 
+  local zoneByQuest, zoneOrder, zoneSeen = {}, {}, {}
+  local function rememberZone(name)
+    if type(name) ~= "string" or name == "" then return "Other" end
+    if issecretvalue and issecretvalue(name) then return "Other" end
+    if not zoneSeen[name] and name ~= "Other" then
+      zoneSeen[name] = true
+      zoneOrder[#zoneOrder + 1] = name
+    end
+    return name
+  end
+  local function zoneOf(questID)
+    if zoneByQuest[questID] then return zoneByQuest[questID] end
+    local name
+    if C_QuestLog and C_QuestLog.GetNextWaypoint and C_Map and C_Map.GetMapInfo then
+      local ok, map = pcall(C_QuestLog.GetNextWaypoint, questID)
+      if ok and type(map) == "number" then
+        local mok, info = pcall(C_Map.GetMapInfo, map)
+        if mok and type(info) == "table" and type(info.name) == "string" then name = info.name end
+      end
+    end
+    name = rememberZone(name)
+    zoneByQuest[questID] = name
+    return name
+  end
+  if C_QuestLog and C_QuestLog.GetNumQuestLogEntries and C_QuestLog.GetInfo then
+    local current
+    local n = C_QuestLog.GetNumQuestLogEntries() or 0
+    for index = 1, n do
+      local ok, info = pcall(C_QuestLog.GetInfo, index)
+      if ok and type(info) == "table" then
+        if info.isHeader then
+          if type(info.title) == "string" and info.title ~= "" and not (issecretvalue and issecretvalue(info.title)) then
+            current = info.title
+          end
+        elseif type(info.questID) == "number" and info.questID > 0 then
+          zoneByQuest[info.questID] = rememberZone(current)
+        end
+      end
+    end
+  end
+
+  local function paintZone(name)
+    local row = nextRow(18)
+    row.span = true
+    row.base = C.panel
+    Tint(row.bg, C.panel)
+    Font(row.label, 12, C.gold, false)
+    row.label:SetText(name)
+    row.tipTitle = name
+    row.tipBody = nil
+    PlaceColumns(row, 0, width - 8, labelW, colW)
+  end
+
+  local function paintGrouped(list)
+    if not (db and db.groupByZone) then
+      for i = 1, #list do paintQuest(list[i]) end
+      return
+    end
+    local buckets = {}
+    for i = 1, #list do
+      local id = list[i]
+      local zone = zoneOf(id)
+      buckets[zone] = buckets[zone] or {}
+      buckets[zone][#buckets[zone] + 1] = id
+    end
+    local shown = {}
+    for i = 1, #zoneOrder do
+      local zone = zoneOrder[i]
+      local quests = buckets[zone]
+      if quests and quests[1] then
+        shown[zone] = true
+        paintZone(zone)
+        for q = 1, #quests do paintQuest(quests[q]) end
+      end
+    end
+    if buckets.Other and buckets.Other[1] then
+      shown.Other = true
+      paintZone("Other")
+      for q = 1, #buckets.Other do paintQuest(buckets.Other[q]) end
+    end
+    for zone, quests in pairs(buckets) do
+      if not shown[zone] and quests[1] then
+        paintZone(zone)
+        for q = 1, #quests do paintQuest(quests[q]) end
+      end
+    end
+  end
+
   local tracked, parked = SplitQuests(roster)
   if #tracked == 0 and #parked == 0 then
     local row = nextRow(28)
@@ -3302,7 +3396,7 @@ function Refresh()
     PlaceColumns(row, 0, width - 8, labelW, colW)
   end
 
-  for q = 1, #tracked do paintQuest(tracked[q]) end
+  paintGrouped(tracked)
 
   if #parked > 0 then
     local row = nextRow(20)
@@ -3316,9 +3410,7 @@ function Refresh()
     row.tipTitle = "Untracked"
     row.tipBody = db.untrackedOpen and "Click to collapse." or "Click to expand."
     PlaceColumns(row, 0, width - 8, labelW, colW)
-    if db.untrackedOpen then
-      for q = 1, #parked do paintQuest(parked[q]) end
-    end
+    if db.untrackedOpen then paintGrouped(parked) end
   end
 
   SweepQuestItems()
