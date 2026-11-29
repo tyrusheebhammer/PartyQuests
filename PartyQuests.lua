@@ -1928,6 +1928,165 @@ local function QuestLogIndex(questID)
   return nil
 end
 
+local function ShowQuestMenu(owner, questID)
+  if type(questID) ~= "number" or not frame then return end
+  if C_QuestLog and C_QuestLog.IsOnQuest then
+    local ok, on = pcall(C_QuestLog.IsOnQuest, questID)
+    if not ok or not on then return end
+  end
+  if GameTooltip then GameTooltip:Hide() end
+
+  local function questTitle()
+    if C_QuestLog and C_QuestLog.GetTitleForQuestID then
+      local ok, text = pcall(C_QuestLog.GetTitleForQuestID, questID)
+      if ok and type(text) == "string" and text ~= "" then return text end
+    end
+    return "Quest"
+  end
+
+  local function selectQuest()
+    local index = QuestLogIndex(questID)
+    if C_QuestLog and C_QuestLog.SetSelectedQuest then pcall(C_QuestLog.SetSelectedQuest, questID) end
+    if index and SelectQuestLogEntry then pcall(SelectQuestLogEntry, index) end
+    return index
+  end
+
+  local function canShare()
+    if not (IsInGroup and IsInGroup()) then return false end
+    if C_QuestLog and C_QuestLog.IsPushableQuest then
+      local ok, value = pcall(C_QuestLog.IsPushableQuest, questID)
+      if ok then return value and true or false end
+    end
+    return true
+  end
+
+  local function canAbandon()
+    if C_QuestLog and C_QuestLog.CanAbandonQuest then
+      local ok, value = pcall(C_QuestLog.CanAbandonQuest, questID)
+      if ok then return value and true or false end
+    end
+    return true
+  end
+
+  local focused = false
+  if C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID then
+    local ok, id = pcall(C_SuperTrack.GetSuperTrackedQuestID)
+    focused = ok and id == questID
+  end
+
+  local function viewQuest()
+    OpenQuest(questID)
+  end
+
+  local function linkQuest()
+    local link
+    if type(GetQuestLink) == "function" then
+      local ok, value = pcall(GetQuestLink, questID)
+      if ok and type(value) == "string" and value ~= "" then link = value end
+    end
+    if not link then
+      local level = 0
+      if C_QuestLog and C_QuestLog.GetQuestDifficultyLevel then
+        local ok, value = pcall(C_QuestLog.GetQuestDifficultyLevel, questID)
+        if ok and type(value) == "number" then level = value end
+      end
+      link = string.format("|cffffff00|Hquest:%d:%d|h[%s]|h|r", questID, level, questTitle())
+    end
+    if ChatEdit_InsertLink and ChatEdit_InsertLink(link) then return end
+    if ChatFrame_OpenChat then ChatFrame_OpenChat(link) end
+  end
+
+  local function focusQuest()
+    if not (C_SuperTrack and C_SuperTrack.SetSuperTrackedQuestID) then return end
+    pcall(C_SuperTrack.SetSuperTrackedQuestID, focused and 0 or questID)
+  end
+
+  local function trackQuest()
+    ToggleUntracked(questID)
+  end
+
+  local function shareQuest()
+    if not canShare() then return end
+    local index = selectQuest()
+    if index and type(QuestLogPushQuest) == "function" then pcall(QuestLogPushQuest, index) end
+  end
+
+  local function abandonQuest()
+    if not canAbandon() or not StaticPopup_Show then return end
+    selectQuest()
+    if C_QuestLog and C_QuestLog.SetAbandonQuest then pcall(C_QuestLog.SetAbandonQuest)
+    elseif SetAbandonQuest then pcall(SetAbandonQuest)
+    else return end
+    local items
+    if C_QuestLog and C_QuestLog.GetAbandonQuestItems then
+      local ok, value = pcall(C_QuestLog.GetAbandonQuestItems)
+      if ok then items = value end
+    elseif GetAbandonQuestItems then
+      local ok, value = pcall(GetAbandonQuestItems)
+      if ok then items = value end
+    end
+    local name = GetAbandonQuestName and GetAbandonQuestName() or questTitle()
+    if type(items) == "string" and items ~= "" then
+      if StaticPopup_Hide then StaticPopup_Hide("ABANDON_QUEST") end
+      StaticPopup_Show("ABANDON_QUEST_WITH_ITEMS", name, items)
+    else
+      if StaticPopup_Hide then StaticPopup_Hide("ABANDON_QUEST_WITH_ITEMS") end
+      StaticPopup_Show("ABANDON_QUEST", name)
+    end
+  end
+
+  local trackLabel = IsUntracked(questID) and "Track" or (OBJECTIVES_STOP_TRACKING or "Stop Tracking")
+  local focusLabel = focused and "Remove Focus" or "Focus"
+  local entries = {
+    { text = questTitle(), title = true },
+    { text = OBJECTIVES_VIEW_IN_QUESTLOG or "View in Quest Log", func = viewQuest },
+    { text = "Link Quest", func = linkQuest },
+  }
+  if C_SuperTrack and C_SuperTrack.SetSuperTrackedQuestID then
+    entries[#entries + 1] = { text = focusLabel, func = focusQuest }
+  end
+  entries[#entries + 1] = { text = trackLabel, func = trackQuest }
+  entries[#entries + 1] = { text = SHARE_QUEST or "Share Quest", func = shareQuest, disabled = not canShare() }
+  entries[#entries + 1] = { text = ABANDON_QUEST or "Abandon Quest", func = abandonQuest, disabled = not canAbandon() }
+  entries[#entries + 1] = { text = CANCEL or "Cancel" }
+
+  if MenuUtil and MenuUtil.CreateContextMenu then
+    MenuUtil.CreateContextMenu(owner or frame, function(_, root)
+      for i = 1, #entries do
+        local entry = entries[i]
+        if entry.title and root.CreateTitle then
+          root:CreateTitle(entry.text)
+        else
+          local button = root:CreateButton(entry.text, entry.func or function() end)
+          if entry.disabled and button and button.SetEnabled then pcall(button.SetEnabled, button, false) end
+        end
+      end
+    end)
+    return
+  end
+  if not (UIDropDownMenu_Initialize and ToggleDropDownMenu and UIDropDownMenu_CreateInfo and UIDropDownMenu_AddButton) then return end
+  if not frame.questMenu then
+    frame.questMenu = CreateFrame("Frame", "PartyQuestsQuestMenu", frame, "UIDropDownMenuTemplate")
+  end
+  UIDropDownMenu_Initialize(frame.questMenu, function()
+    for i = 1, #entries do
+      local entry = entries[i]
+      if not entry.title then
+        local info = UIDropDownMenu_CreateInfo()
+        info.text = entry.text
+        info.func = entry.func
+        info.disabled = entry.disabled
+        info.notCheckable = true
+        UIDropDownMenu_AddButton(info)
+      end
+    end
+  end, "MENU")
+  ToggleDropDownMenu(1, nil, frame.questMenu, "cursor", 0, 0)
+  if DropDownList1 then
+    DropDownList1:SetFrameStrata("TOOLTIP")
+  end
+end
+
 local function SpecialItem(questID, complete)
   if type(GetQuestLogSpecialItemInfo) ~= "function" then return nil end
   local index = QuestLogIndex(questID)
@@ -2210,6 +2369,11 @@ local function AcquireRow()
   end)
   row:SetScript("OnMouseUp", function(self, button)
     if self.item and self.item:IsShown() and self.item:IsMouseOver() then return end
+    if self.play and self.play:IsShown() and self.play:IsMouseOver() then return end
+    if button == "RightButton" and self.questID then
+      ShowQuestMenu(self, self.questID)
+      return
+    end
     if button ~= "LeftButton" or not db then return end
     if self.action == "toggle-untracked" then
       db.untrackedOpen = not db.untrackedOpen
@@ -2988,7 +3152,7 @@ function Refresh()
       end
     end
     local hint = IsUntracked(questID) and "Shift-click to track again." or "Shift-click to move this quest to Untracked."
-    if haveMine then hint = "Click to open in the quest log.\n" .. hint end
+    if haveMine then hint = "Click to open in the quest log.\nRight-click for quest actions.\n" .. hint end
     row.tipTitle = levelText ~= "" and (levelText .. "  " .. title) or title
     row.tipBody = #names > 0 and (table.concat(names, ", ") .. "\n" .. hint) or hint
     if mineQuest and mineQuest.failed then
@@ -3041,6 +3205,7 @@ function Refresh()
       local info = objectives[o]
       alt = not alt
       local objRow = nextRow(18)
+      objRow.questID = questID
       objRow.span = false
       objRow.base = alt and C.rowAlt or C.row
       Tint(objRow.bg, objRow.base)
