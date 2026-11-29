@@ -800,6 +800,8 @@ local function SenderInGroup(sender)
   return false
 end
 
+local shareGate = {}
+
 local function OnAddon(prefix, text, channel, sender)
   if prefix ~= PREFIX or type(text) ~= "string" or type(sender) ~= "string" then return end
   if IsSelf(sender) then return end
@@ -808,6 +810,31 @@ local function OnAddon(prefix, text, channel, sender)
   if text == "H" then
     ScheduleSend(true)
     SendXP()
+    return
+  end
+  if text:sub(1, 1) == "S" then
+    local ask = SplitFields(text)
+    local questID = ask[1] == "S" and tonumber(ask[2]) or nil
+    local who = ask[3]
+    if not questID or type(who) ~= "string" or not SamePerson(who, MyKey()) then return end
+    if not (C_QuestLog and C_QuestLog.IsOnQuest) then return end
+    local onOK, on = pcall(C_QuestLog.IsOnQuest, questID)
+    if not onOK or not on then return end
+    if C_QuestLog.IsPushableQuest then
+      local pushOK, push = pcall(C_QuestLog.IsPushableQuest, questID)
+      if pushOK and not push then return end
+    end
+    local now = GetTime()
+    if shareGate[questID] and now - shareGate[questID] < 8 then return end
+    shareGate[questID] = now
+    local index
+    if C_QuestLog.GetLogIndexForQuestID then
+      local indexOK, value = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+      if indexOK and type(value) == "number" and value > 0 then index = value end
+    end
+    if C_QuestLog.SetSelectedQuest then pcall(C_QuestLog.SetSelectedQuest, questID) end
+    if index and SelectQuestLogEntry then pcall(SelectQuestLogEntry, index) end
+    if index and type(QuestLogPushQuest) == "function" then pcall(QuestLogPushQuest, index) end
     return
   end
   local member = EnsureMember(sender)
@@ -1426,12 +1453,67 @@ local function NoteProgress()
   end
 end
 
+local function PlayerOnQuest(questID)
+  if not (C_QuestLog and C_QuestLog.IsOnQuest) then return false end
+  local ok, on = pcall(C_QuestLog.IsOnQuest, questID)
+  return ok and on and true or false
+end
+
+-- nil when this client cannot say. A watch type of 0 is still watched.
+local function NativeWatched(questID)
+  if C_QuestLog and C_QuestLog.GetQuestWatchType then
+    local ok, watchType = pcall(C_QuestLog.GetQuestWatchType, questID)
+    if ok then return watchType ~= nil end
+  end
+  local index
+  if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+    local ok, value = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+    if ok and type(value) == "number" and value > 0 then index = value end
+  end
+  if index and type(IsQuestWatched) == "function" then
+    local ok, watched = pcall(IsQuestWatched, index)
+    if ok then return watched and true or false end
+  end
+end
+
 local function IsUntracked(questID)
+  if PlayerOnQuest(questID) then
+    local watched = NativeWatched(questID)
+    if watched ~= nil then return not watched end
+  end
   local bag = db and db.untracked
   return bag and bag[tostring(questID)] and true or false
 end
 
 local function ToggleUntracked(questID)
+  if PlayerOnQuest(questID) then
+    local watched = NativeWatched(questID)
+    if watched ~= nil then
+      if watched then
+        if C_QuestLog and C_QuestLog.RemoveQuestWatch then pcall(C_QuestLog.RemoveQuestWatch, questID) end
+        if type(RemoveQuestWatch) == "function" and not (C_QuestLog and C_QuestLog.RemoveQuestWatch) then
+          local index
+          if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+            local ok, value = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+            if ok and type(value) == "number" then index = value end
+          end
+          if index then pcall(RemoveQuestWatch, index) end
+        end
+      else
+        if C_QuestLog and C_QuestLog.AddQuestWatch then pcall(C_QuestLog.AddQuestWatch, questID) end
+        if type(AddQuestWatch) == "function" and not (C_QuestLog and C_QuestLog.AddQuestWatch) then
+          local index
+          if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+            local ok, value = pcall(C_QuestLog.GetLogIndexForQuestID, questID)
+            if ok and type(value) == "number" then index = value end
+          end
+          if index then pcall(AddQuestWatch, index) end
+        end
+      end
+      ScheduleRefresh()
+      return
+    end
+  end
   if type(db.untracked) ~= "table" then db.untracked = {} end
   local key = tostring(questID)
   if db.untracked[key] then db.untracked[key] = nil else db.untracked[key] = true end
@@ -1931,10 +2013,6 @@ end
 
 local function ShowQuestMenu(owner, questID)
   if type(questID) ~= "number" or not frame then return end
-  if C_QuestLog and C_QuestLog.IsOnQuest then
-    local ok, on = pcall(C_QuestLog.IsOnQuest, questID)
-    if not ok or not on then return end
-  end
   if GameTooltip then GameTooltip:Hide() end
 
   local function questTitle()
@@ -2038,18 +2116,49 @@ local function ShowQuestMenu(owner, questID)
 
   local trackLabel = IsUntracked(questID) and "Track" or (OBJECTIVES_STOP_TRACKING or "Stop Tracking")
   local focusLabel = focused and "Remove Focus" or "Focus"
-  local entries = {
-    { text = questTitle(), title = true },
-    { text = OBJECTIVES_VIEW_IN_QUESTLOG or "View in Quest Log", func = viewQuest },
-    { text = "Link Quest", func = linkQuest },
-  }
-  if C_SuperTrack and C_SuperTrack.SetSuperTrackedQuestID then
-    entries[#entries + 1] = { text = focusLabel, func = focusQuest }
+  local entries
+  if not PlayerOnQuest(questID) then
+    local holder
+    local roster = Roster()
+    for i = 1, #roster do
+      local person = roster[i]
+      if person.unit ~= "player" then
+        local quest, data = QuestBy(person, questID)
+        if quest and data and data.seen then holder = person break end
+      end
+    end
+    local shownTitle = questTitle()
+    if shownTitle == "Quest" then
+      local title = QuestPresentation(questID, roster)
+      if type(title) == "string" and title ~= "" then shownTitle = title end
+    end
+    entries = {
+      { text = shownTitle, title = true },
+      {
+        text = "Request Quest",
+        disabled = not holder,
+        func = function()
+          if holder and GroupChannel() then
+            SendRaw("S" .. US .. tostring(questID) .. US .. holder.key)
+          end
+        end,
+      },
+      { text = CANCEL or "Cancel" },
+    }
+  else
+    entries = {
+      { text = questTitle(), title = true },
+      { text = OBJECTIVES_VIEW_IN_QUESTLOG or "View in Quest Log", func = viewQuest },
+      { text = "Link Quest", func = linkQuest },
+    }
+    if C_SuperTrack and C_SuperTrack.SetSuperTrackedQuestID then
+      entries[#entries + 1] = { text = focusLabel, func = focusQuest }
+    end
+    entries[#entries + 1] = { text = trackLabel, func = trackQuest }
+    entries[#entries + 1] = { text = SHARE_QUEST or "Share Quest", func = shareQuest, disabled = not canShare() }
+    entries[#entries + 1] = { text = ABANDON_QUEST or "Abandon Quest", func = abandonQuest, disabled = not canAbandon() }
+    entries[#entries + 1] = { text = CANCEL or "Cancel" }
   end
-  entries[#entries + 1] = { text = trackLabel, func = trackQuest }
-  entries[#entries + 1] = { text = SHARE_QUEST or "Share Quest", func = shareQuest, disabled = not canShare() }
-  entries[#entries + 1] = { text = ABANDON_QUEST or "Abandon Quest", func = abandonQuest, disabled = not canAbandon() }
-  entries[#entries + 1] = { text = CANCEL or "Cancel" }
 
   if MenuUtil and MenuUtil.CreateContextMenu then
     MenuUtil.CreateContextMenu(owner or frame, function(_, root)
@@ -2682,7 +2791,7 @@ local function BuildFrame()
     GameTooltip:SetText("Party Quests", C.gold[1], C.gold[2], C.gold[3])
     local line = (db and db.locked) and "Locked. /partyquests to unlock." or "Drag to move. Drag the corner to resize. Right-click for options."
     GameTooltip:AddLine(line, C.text[1], C.text[2], C.text[3], true)
-    GameTooltip:AddLine("Shift-click a quest to move it to Untracked.", C.muted[1], C.muted[2], C.muted[3], true)
+    GameTooltip:AddLine("Shift-click a quest to track or stop tracking.", C.muted[1], C.muted[2], C.muted[3], true)
     GameTooltip:Show()
   end)
   drag:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
@@ -3183,8 +3292,12 @@ function Refresh()
         names[#names + 1] = roster[i].short
       end
     end
-    local hint = IsUntracked(questID) and "Shift-click to track again." or "Shift-click to move this quest to Untracked."
-    if haveMine then hint = "Click to open in the quest log.\nRight-click for quest actions.\n" .. hint end
+    local hint = IsUntracked(questID) and "Shift-click to track." or "Shift-click to stop tracking."
+    if haveMine then
+      hint = "Click to open in the quest log.\nRight-click for quest actions.\n" .. hint
+    else
+      hint = "Right-click to request this quest.\n" .. hint
+    end
     row.tipTitle = levelText ~= "" and (levelText .. "  " .. title) or title
     row.tipBody = #names > 0 and (table.concat(names, ", ") .. "\n" .. hint) or hint
     if mineQuest and mineQuest.failed then
@@ -3451,6 +3564,7 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
 events:RegisterEvent("GROUP_ROSTER_UPDATE")
 events:RegisterEvent("QUEST_LOG_UPDATE")
+events:RegisterEvent("QUEST_WATCH_LIST_CHANGED")
 events:RegisterEvent("QUEST_ACCEPTED")
 events:RegisterEvent("QUEST_REMOVED")
 events:RegisterEvent("UNIT_QUEST_LOG_CHANGED")
