@@ -7,26 +7,30 @@ local PREFIX = "PartyQuests"
 local US = "\31"
 local BUILD = (type(GetBuildInfo) == "function" and select(4, GetBuildInfo())) or 16001
 local FOREVER = BUILD >= 16000 and BUILD < 20000
-local WHITE = "Interface\\Buttons\\WHITE8x8"
-local BODY = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
-local DISPLAY = "Fonts\\MORPHEUS.TTF"
-
-local TITLE_H = 28
-local HEAD_H = 36
-local FOOT_H = 18
-local LABEL_W = 210
-local LEVEL_W = 36
-local LEVEL_X = 6
-local NAME_X = LEVEL_X + LEVEL_W + 8
-local ITEM_SIZE = 16
-local ITEM_GAP = 2
-local OBJ_X = NAME_X + 16
-local COL_W = 64
-local MIN_W, MIN_H = 220, 120
-local MAX_W, MAX_H = 1400, 1000
-local MAX_COLS = 5
-local MAX_QUESTS = 40
-local MAX_OBJECTIVES = 15
+-- One table, not a local each. This client's Lua stops loading a file at 200 locals.
+local UI = {
+  white = "Interface\\Buttons\\WHITE8x8",
+  body = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF",
+  display = "Fonts\\MORPHEUS.TTF",
+  titleH = 28,
+  headH = 36,
+  footH = 18,
+  labelW = 210,
+  levelW = 36,
+  levelX = 6,
+  itemSize = 16,
+  itemGap = 2,
+  colW = 64,
+  minW = 220,
+  minH = 120,
+  maxW = 1400,
+  maxH = 1000,
+  maxCols = 5,
+  maxQuests = 40,
+  maxObjectives = 15,
+}
+UI.nameX = UI.levelX + UI.levelW + 8
+UI.objX = UI.nameX + 16
 
 local C = {
   bg = { 0.055, 0.050, 0.045, 0.94 },
@@ -110,16 +114,16 @@ local function InitDB()
   if type(db.y) ~= "number" then db.y = DEFAULTS.y end
   if type(db.point) ~= "string" then db.point = DEFAULTS.point end
   if type(db.relPoint) ~= "string" then db.relPoint = DEFAULTS.relPoint end
-  if type(db.width) ~= "number" or db.width < MIN_W or db.width > MAX_W then db.width = DEFAULTS.width end
-  if type(db.height) ~= "number" or db.height < MIN_H or db.height > MAX_H then db.height = DEFAULTS.height end
+  if type(db.width) ~= "number" or db.width < UI.minW or db.width > UI.maxW then db.width = DEFAULTS.width end
+  if type(db.height) ~= "number" or db.height < UI.minH or db.height > UI.maxH then db.height = DEFAULTS.height end
   if type(db.opacity) ~= "number" or db.opacity < 20 or db.opacity > 100 then db.opacity = DEFAULTS.opacity end
 end
 
 local function Font(fs, size, color, display)
   if not fs then return end
-  local path = display and DISPLAY or BODY
+  local path = display and UI.display or UI.body
   local ok = fs:SetFont(path, size, "")
-  if not ok then fs:SetFont(BODY, size, "") end
+  if not ok then fs:SetFont(UI.body, size, "") end
   local c = color or C.text
   fs:SetTextColor(c[1], c[2], c[3], c[4] or 1)
   if fs.SetShadowColor then
@@ -130,7 +134,7 @@ end
 
 local function Paint(target, color, border)
   if not target or not target.SetBackdrop then return end
-  target:SetBackdrop({ bgFile = WHITE, edgeFile = WHITE, edgeSize = 1 })
+  target:SetBackdrop({ bgFile = UI.white, edgeFile = UI.white, edgeSize = 1 })
   local c = color or C.bg
   target:SetBackdropColor(c[1], c[2], c[3], c[4] or 1)
   local b = border or C.border
@@ -158,7 +162,7 @@ end
 
 local function Solid(parent, layer, color)
   local tex = parent:CreateTexture(nil, layer or "BACKGROUND")
-  tex:SetTexture(WHITE)
+  tex:SetTexture(UI.white)
   tex:SetVertexColor(color[1], color[2], color[3], color[4] or 1)
   return tex
 end
@@ -341,7 +345,7 @@ end
 local function Roster()
   local list, seen = {}, {}
   local function add(unit)
-    if not UnitExists(unit) or #list >= MAX_COLS then return end
+    if not UnitExists(unit) or #list >= UI.maxCols then return end
     local chatName = UnitChatName(unit)
     if not chatName then return end
     if seen[Flat(chatName)] then return end
@@ -514,12 +518,12 @@ local function ReadMine()
         local ok, isWorld = pcall(C_QuestLog.IsWorldQuest, questID)
         world = ok and isWorld and true or false
       end
-      if not world and #order < MAX_QUESTS then
+      if not world and #order < UI.maxQuests then
         local objectives = {}
         local ok, raw = pcall(C_QuestLog.GetQuestObjectives, questID)
         if ok and type(raw) == "table" then
           for i, objective in ipairs(raw) do
-            if #objectives >= MAX_OBJECTIVES then break end
+            if #objectives >= UI.maxObjectives then break end
             if type(objective) == "table" then
               local text, required, fulfilled, finished, objType
               pcall(function()
@@ -753,7 +757,7 @@ local function ParseObjectives(blob)
   local list = {}
   if type(blob) ~= "string" or blob == "" then return list end
   for piece in blob:gmatch("[^;]+") do
-    if #list >= MAX_OBJECTIVES then break end
+    if #list >= UI.maxObjectives then break end
     local index, fulfilled, required, done, kind, label =
       piece:match("^(%d+)/(%d+)/(%d+)/([01])/([op])/(.*)$")
     if index then
@@ -852,7 +856,7 @@ local function OnAddon(prefix, text, channel, sender)
   if kind ~= "Q" and kind ~= "A" then return end
   member.staging = member.staging or {}
   if kind == "Q" then
-    if not member.quests[questID] and QuestCount(member) >= MAX_QUESTS then return end
+    if not member.quests[questID] and QuestCount(member) >= UI.maxQuests then return end
     local title = Clean(parts[4], 80)
     if title == "" then title = "Quest " .. questID end
     local level = tonumber(parts[6])
@@ -875,7 +879,7 @@ local function OnAddon(prefix, text, channel, sender)
     local quest = member.quests[questID]
     local extra = ParseObjectives(parts[3])
     for i = 1, #extra do
-      if #quest.objectives >= MAX_OBJECTIVES then break end
+      if #quest.objectives >= UI.maxObjectives then break end
       quest.objectives[#quest.objectives + 1] = extra[i]
     end
     member.staging[questID] = true
@@ -1159,7 +1163,7 @@ local function GroupPartyLines(lines, roster)
           end
         elseif current then
           local parsed = ParseProgressText(text, line)
-          if parsed and #current.objs < MAX_OBJECTIVES then
+          if parsed and #current.objs < UI.maxObjectives then
             current.objs[#current.objs + 1] = parsed
           end
         end
@@ -1562,7 +1566,7 @@ local function SplitQuests(roster)
   end
   OrderQuests(tracked, true)
   OrderQuests(parked, false)
-  while #tracked > MAX_QUESTS do table.remove(tracked) end
+  while #tracked > UI.maxQuests do table.remove(tracked) end
   return tracked, parked
 end
 
@@ -1734,7 +1738,7 @@ local function Metrics(cols)
     width = ((frame and frame:GetWidth()) or DEFAULTS.width) - 32
   end
   cols = math.max(1, cols or 1)
-  local minLabel, minCol = 110, COL_W
+  local minLabel, minCol = 110, UI.colW
   local spare = width - minLabel - cols * minCol
   local labelW, colW
   if spare >= 0 then
@@ -1749,14 +1753,14 @@ local function Metrics(cols)
 end
 
 local function PlaceColumns(row, count, spanWidth, labelW, colW)
-  labelW = labelW or LABEL_W
-  colW = colW or COL_W
+  labelW = labelW or UI.labelW
+  colW = colW or UI.colW
   if row.span then
     row.label:SetWidth(spanWidth or (labelW + colW))
   else
     row.label:SetWidth(math.max(40, labelW - 10))
   end
-  for i = 1, MAX_COLS do
+  for i = 1, UI.maxCols do
     local cell = row.cells[i]
     if i <= count and not row.span then
       cell:Show()
@@ -2041,7 +2045,7 @@ local function EnsureItem(row)
     button = CreateFrame("Button", nil, row)
     button.secure = false
   end
-  button:SetSize(ITEM_SIZE, ITEM_SIZE)
+  button:SetSize(UI.itemSize, UI.itemSize)
   button:SetFrameLevel((row:GetFrameLevel() or 0) + 6)
   if button.RegisterForClicks then
     pcall(button.RegisterForClicks, button, "LeftButtonUp", "LeftButtonDown")
@@ -2129,8 +2133,8 @@ local function ShowQuestItem(row, questID, info)
   button.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
   PaintItemCount(button, info.charges)
   button:ClearAllPoints()
-  button:SetPoint("LEFT", row, "LEFT", NAME_X, 0)
-  button:SetSize(ITEM_SIZE, ITEM_SIZE)
+  button:SetPoint("LEFT", row, "LEFT", UI.nameX, 0)
+  button:SetSize(UI.itemSize, UI.itemSize)
   ClaimQuestItem(button)
   button:Show()
   ApplyItemCooldown(button, info.index)
@@ -2165,8 +2169,8 @@ local function AcquireRow()
   row.bg = Solid(row, "BACKGROUND", C.row)
   row.bg:SetAllPoints()
   row.level = row:CreateFontString(nil, "OVERLAY")
-  row.level:SetPoint("LEFT", LEVEL_X, 0)
-  row.level:SetWidth(LEVEL_W)
+  row.level:SetPoint("LEFT", UI.levelX, 0)
+  row.level:SetWidth(UI.levelW)
   row.level:SetJustifyH("RIGHT")
   row.level:SetJustifyV("MIDDLE")
   row.level:SetWordWrap(false)
@@ -2179,7 +2183,7 @@ local function AcquireRow()
   row.label:SetWordWrap(false)
   Font(row.label, 12, C.text, false)
   row.cells = {}
-  for i = 1, MAX_COLS do
+  for i = 1, UI.maxCols do
     local cell = row:CreateFontString(nil, "OVERLAY")
     cell:SetJustifyH("CENTER")
     cell:SetJustifyV("MIDDLE")
@@ -2417,13 +2421,13 @@ local function BuildOptions()
   if opacity.SetObeyStepOnDrag then opacity:SetObeyStepOnDrag(true) end
   opacity:SetValue(100)
   local track = opacity:CreateTexture(nil, "BACKGROUND")
-  track:SetTexture(WHITE)
+  track:SetTexture(UI.white)
   track:SetVertexColor(C.row[1], C.row[2], C.row[3], 1)
   track:SetPoint("LEFT")
   track:SetPoint("RIGHT")
   track:SetHeight(4)
   local thumb = opacity:CreateTexture(nil, "ARTWORK")
-  thumb:SetTexture(WHITE)
+  thumb:SetTexture(UI.white)
   thumb:SetSize(12, 14)
   thumb:SetVertexColor(C.gold[1], C.gold[2], C.gold[3], 1)
   opacity:SetThumbTexture(thumb)
@@ -2469,10 +2473,10 @@ local function BuildFrame()
   frame:SetMovable(true)
   frame:SetResizable(true)
   if frame.SetResizeBounds then
-    frame:SetResizeBounds(MIN_W, MIN_H, MAX_W, MAX_H)
+    frame:SetResizeBounds(UI.minW, UI.minH, UI.maxW, UI.maxH)
   elseif frame.SetMinResize then
-    frame:SetMinResize(MIN_W, MIN_H)
-    if frame.SetMaxResize then frame:SetMaxResize(MAX_W, MAX_H) end
+    frame:SetMinResize(UI.minW, UI.minH)
+    if frame.SetMaxResize then frame:SetMaxResize(UI.maxW, UI.maxH) end
   end
   frame:EnableMouse(true)
   frame:Hide()
@@ -2488,7 +2492,7 @@ local function BuildFrame()
   local drag = CreateFrame("Button", nil, frame)
   drag:SetPoint("TOPLEFT", 0, 0)
   drag:SetPoint("TOPRIGHT", -26, 0)
-  drag:SetHeight(TITLE_H)
+  drag:SetHeight(UI.titleH)
   drag:RegisterForDrag("LeftButton")
   drag:RegisterForClicks("RightButtonUp")
   drag:SetScript("OnDragStart", function()
@@ -2529,8 +2533,8 @@ local function BuildFrame()
   close:SetScript("OnLeave", function() closeText:SetTextColor(C.gold[1], C.gold[2], C.gold[3], 1) end)
 
   scroll = CreateFrame("ScrollFrame", "PartyQuestsScroll", frame, "UIPanelScrollFrameTemplate")
-  scroll:SetPoint("TOPLEFT", 6, -(TITLE_H + HEAD_H))
-  scroll:SetPoint("BOTTOMRIGHT", -26, FOOT_H)
+  scroll:SetPoint("TOPLEFT", 6, -(UI.titleH + UI.headH))
+  scroll:SetPoint("BOTTOMRIGHT", -26, UI.footH)
   content = CreateFrame("Frame", nil, scroll)
   content:SetSize(20, 20)
   scroll:SetScrollChild(content)
@@ -2544,7 +2548,7 @@ local function BuildFrame()
   end)
 
   header = CreateFrame("Frame", nil, frame)
-  header:SetHeight(HEAD_H)
+  header:SetHeight(UI.headH)
   header:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 0, 0)
   header:SetPoint("BOTTOMRIGHT", scroll, "TOPRIGHT", 0, 0)
   local function SortButton(text, mode, tip, x, width)
@@ -2588,16 +2592,16 @@ local function BuildFrame()
   header.sortLevel = SortButton(
     "Level", "level",
     "Session-only sort, low to high. Click again to restore log order.",
-    LEVEL_X, NAME_X - LEVEL_X - 2
+    UI.levelX, UI.nameX - UI.levelX - 2
   )
   header.sortLevel.label:ClearAllPoints()
-  header.sortLevel.label:SetPoint("RIGHT", header.sortLevel, "LEFT", LEVEL_W, 0)
-  header.sortLevel.label:SetWidth(LEVEL_W + LEVEL_X)
+  header.sortLevel.label:SetPoint("RIGHT", header.sortLevel, "LEFT", UI.levelW, 0)
+  header.sortLevel.label:SetWidth(UI.levelW + UI.levelX)
   header.sortLevel.label:SetJustifyH("RIGHT")
   header.sortName = SortButton(
     "Name", "name",
     "Session-only sort, A to Z. Click again to restore log order.",
-    NAME_X, math.max(24, LABEL_W - NAME_X - 2)
+    UI.nameX, math.max(24, UI.labelW - UI.nameX - 2)
   )
   SyncSortButtons = function()
     local function paint(button)
@@ -2607,9 +2611,9 @@ local function BuildFrame()
     paint(header.sortName)
   end
   header.cols = {}
-  for i = 1, MAX_COLS do
+  for i = 1, UI.maxCols do
     local col = CreateFrame("Frame", nil, header)
-    col:SetHeight(HEAD_H)
+    col:SetHeight(UI.headH)
     col.level = col:CreateFontString(nil, "OVERLAY")
     col.level:ClearAllPoints()
     col.level:SetPoint("TOPLEFT", 1, -1)
@@ -2839,10 +2843,10 @@ function Refresh()
   if cols < 1 then cols = 1 end
   local labelW, colW, width = Metrics(cols)
 
-  local nameColW = math.max(24, labelW - NAME_X - 2)
+  local nameColW = math.max(24, labelW - UI.nameX - 2)
   header.sortName:SetWidth(nameColW)
   header.sortName.label:SetWidth(nameColW)
-  for i = 1, MAX_COLS do
+  for i = 1, UI.maxCols do
     local col = header.cols[i]
     local person = roster[i]
     if person then
@@ -2938,7 +2942,7 @@ function Refresh()
     row.label:SetJustifyV("MIDDLE")
     row.label:SetWordWrap(false)
     if row.label.SetNonSpaceWrap then row.label:SetNonSpaceWrap(false) end
-    for i = 1, MAX_COLS do
+    for i = 1, UI.maxCols do
       row.cells[i]:SetJustifyV("MIDDLE")
       row.cells[i]:SetWordWrap(false)
     end
@@ -2959,14 +2963,14 @@ function Refresh()
     local levelText = (level and level > 0) and tostring(level) or ""
     row.level:Show()
     row.level:ClearAllPoints()
-    row.level:SetPoint("LEFT", row, "LEFT", LEVEL_X, 0)
-    row.level:SetWidth(LEVEL_W)
+    row.level:SetPoint("LEFT", row, "LEFT", UI.levelX, 0)
+    row.level:SetWidth(UI.levelW)
     Font(row.level, 12, titleColor, false)
     row.level:SetText(levelText)
-    local nameX = NAME_X
+    local nameX = UI.nameX
     local itemInfo = SpecialItem(questID, mineQuest and mineQuest.complete)
     if ShowQuestItem(row, questID, itemInfo) then
-      nameX = NAME_X + ITEM_SIZE + ITEM_GAP
+      nameX = UI.nameX + UI.itemSize + UI.itemGap
     end
     row.label:ClearAllPoints()
     row.label:SetPoint("LEFT", row, "LEFT", nameX, 0)
@@ -3061,9 +3065,9 @@ function Refresh()
       objRow.tipTitle = info.label or "Objective"
       objRow.tipBody = table.concat(bits, "\n")
       PlaceColumns(objRow, #roster, nil, labelW, colW)
-      local objW = math.max(24, labelW - OBJ_X - 4)
+      local objW = math.max(24, labelW - UI.objX - 4)
       objRow.label:ClearAllPoints()
-      objRow.label:SetPoint("LEFT", objRow, "LEFT", OBJ_X, 0)
+      objRow.label:SetPoint("LEFT", objRow, "LEFT", UI.objX, 0)
       objRow.label:SetWidth(objW)
       objRow.label:SetText(info.label or "Objective")
       local textH = objRow.label:GetStringHeight() or 0
@@ -3077,7 +3081,7 @@ function Refresh()
         y = y + (rowH - 18)
         objRow.label:SetJustifyV("TOP")
         objRow.label:ClearAllPoints()
-        objRow.label:SetPoint("TOPLEFT", objRow, "TOPLEFT", OBJ_X, -2)
+        objRow.label:SetPoint("TOPLEFT", objRow, "TOPLEFT", UI.objX, -2)
         for c = 1, #roster do
           local cell = objRow.cells[c]
           cell:SetJustifyV("TOP")
