@@ -118,6 +118,7 @@ local function InitDB()
   if type(db.width) ~= "number" or db.width < UI.minW or db.width > UI.maxW then db.width = DEFAULTS.width end
   if type(db.height) ~= "number" or db.height < UI.minH or db.height > UI.maxH then db.height = DEFAULTS.height end
   if type(db.opacity) ~= "number" or db.opacity < 20 or db.opacity > 100 then db.opacity = DEFAULTS.opacity end
+  if type(db.zonesCollapsed) ~= "table" then db.zonesCollapsed = {} end
 end
 
 local function Font(fs, size, color, display)
@@ -2490,6 +2491,13 @@ local function AcquireRow()
       ScheduleRefresh()
       return
     end
+    if self.action == "toggle-zone" and self.zoneName then
+      if type(db.zonesCollapsed) ~= "table" then db.zonesCollapsed = {} end
+      if db.zonesCollapsed[self.zoneName] then db.zonesCollapsed[self.zoneName] = nil
+      else db.zonesCollapsed[self.zoneName] = true end
+      ScheduleRefresh()
+      return
+    end
     if self.action == "quest" and self.questID then
       if IsShiftKeyDown and IsShiftKeyDown() then
         ToggleUntracked(self.questID)
@@ -3229,6 +3237,7 @@ function Refresh()
     row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -y)
     row:SetPoint("RIGHT", content, "RIGHT", 0, 0)
     row.action = nil
+    row.zoneName = nil
     row.questID = nil
     if row.play then
       row.play:Hide()
@@ -3444,16 +3453,21 @@ function Refresh()
     end
   end
 
-  local function paintZone(name)
+  local function paintZone(name, count)
+    local closed = db.zonesCollapsed and db.zonesCollapsed[name]
     local row = nextRow(18)
+    row.action = "toggle-zone"
+    row.zoneName = name
     row.span = true
     row.base = C.panel
     Tint(row.bg, C.panel)
     Font(row.label, 12, C.gold, false)
-    row.label:SetText(name)
+    local mark = closed and "+" or "-"
+    row.label:SetText(mark .. "  " .. name .. " (" .. count .. ")")
     row.tipTitle = name
-    row.tipBody = nil
+    row.tipBody = closed and "Click to expand." or "Click to collapse."
     PlaceColumns(row, 0, width - 8, labelW, colW)
+    return not closed
   end
 
   local function paintGrouped(list)
@@ -3469,26 +3483,17 @@ function Refresh()
       buckets[zone][#buckets[zone] + 1] = id
     end
     local shown = {}
-    for i = 1, #zoneOrder do
-      local zone = zoneOrder[i]
+    local function paintBucket(zone)
       local quests = buckets[zone]
-      if quests and quests[1] then
-        shown[zone] = true
-        paintZone(zone)
+      if not quests or not quests[1] or shown[zone] then return end
+      shown[zone] = true
+      if paintZone(zone, #quests) then
         for q = 1, #quests do paintQuest(quests[q]) end
       end
     end
-    if buckets.Other and buckets.Other[1] then
-      shown.Other = true
-      paintZone("Other")
-      for q = 1, #buckets.Other do paintQuest(buckets.Other[q]) end
-    end
-    for zone, quests in pairs(buckets) do
-      if not shown[zone] and quests[1] then
-        paintZone(zone)
-        for q = 1, #quests do paintQuest(quests[q]) end
-      end
-    end
+    for i = 1, #zoneOrder do paintBucket(zoneOrder[i]) end
+    paintBucket("Other")
+    for zone in pairs(buckets) do paintBucket(zone) end
   end
 
   local tracked, parked = SplitQuests(roster)
